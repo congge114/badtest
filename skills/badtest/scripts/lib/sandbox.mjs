@@ -44,8 +44,8 @@ export async function runSandbox(rootDir, recon, opts = {}) {
       rootCause: title, recommendation,
     }));
   };
-  const run = (command, args, duration = timeout, env = process.env) => spawnSync(command, args, {
-    cwd: copy, encoding: 'utf8', shell: false, windowsHide: true,
+  const run = (command, args, duration = timeout, env = process.env, workdir = copy) => spawnSync(command, args, {
+    cwd: workdir, encoding: 'utf8', shell: false, windowsHide: true,
     timeout: duration, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, env,
   });
 
@@ -177,7 +177,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
       const command = engine === 'orbstack' ? 'docker' : engine;
       result.container.reason = '未发现容器引擎';
       if (command) {
-        const info = run(command, ['info'], 5000);
+        const info = run(command, ['info'], 5000, process.env, os.tmpdir());
         result.container.reason = '容器服务不可用';
         if (info.status === 0) {
           const images = opts.mode === 'nuclear' ? ['node:22-slim', 'node:22-alpine'] : ['node:22-slim'];
@@ -194,8 +194,12 @@ export async function runSandbox(rootDir, recon, opts = {}) {
     }
   } finally {
     if (!opts.keepSandbox) {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-      result.tempDirCleaned = true;
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        result.tempDirCleaned = true;
+      } catch {
+        result.tempDirCleaned = false;
+      }
     }
   }
   return result;

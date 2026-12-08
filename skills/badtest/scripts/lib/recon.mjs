@@ -27,7 +27,7 @@ function isCaseSensitiveFs() {
     fs.writeFileSync(path.join(dir, 'probe'), '');
     return !fs.existsSync(path.join(dir, 'PROBE'));
   } finally {
-    fs.rmSync(dir, { recursive: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 

@@ -173,7 +173,7 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
     }
   } finally {
     if (process.platform !== 'win32' && readOnly) fs.chmodSync(readOnly, 0o755);
-    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
   return { target, mode, casesRun, passed, findings, summary: { failed: casesRun - passed } };
 }

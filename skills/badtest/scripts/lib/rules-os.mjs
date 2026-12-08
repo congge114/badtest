@@ -45,11 +45,14 @@ const capability = new Set(['WIN_POSIX_FORK', 'MAC_LINUX_PROC_SYS', 'LINUX_MAC_O
 const ruleOs = id => ({ WIN: 'windows', MAC: 'macos', LINUX: 'linux' })[id.split('_')[0]];
 const imports = /\b(?:import\s*(?:\(\s*)?|require\s*\(\s*|(?:import|export)\s+[^;]*?\bfrom\s*)["'](\.{1,2}\/[^"']+)["']/g;
 
-function checkPathCase(absPath, namesByDir) {
-  const { root } = path.parse(absPath);
-  let current = root;
+function checkPathCase(absPath, baseDir, namesByDir) {
+  const relToBase = baseDir ? path.relative(baseDir, absPath) : '';
+  const withinBase = Boolean(baseDir && relToBase && relToBase !== '..' &&
+    !relToBase.startsWith('..' + path.sep) && !path.isAbsolute(relToBase));
+  let current = withinBase ? baseDir : path.parse(absPath).root;
+  const relParts = (withinBase ? relToBase : path.relative(current, absPath)).split(path.sep).filter(Boolean);
   let exact = true;
-  for (const part of path.relative(root, absPath).split(path.sep)) {
+  for (const part of relParts) {
     if (!namesByDir.has(current)) {
       try {
         namesByDir.set(current, fs.readdirSync(current));
@@ -70,7 +73,7 @@ function checkPathCase(absPath, namesByDir) {
   }
 }
 
-function hasImportCaseMismatch(file, target, namesByDir) {
+function hasImportCaseMismatch(file, target, baseDir, namesByDir) {
   const resolved = path.resolve(path.dirname(file.absPath), target.split(/[?#]/)[0]);
   const extensions = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts', '.json'];
   const candidates = [resolved];
@@ -79,7 +82,7 @@ function hasImportCaseMismatch(file, target, namesByDir) {
   } else if (/\.[cm]?js$/.test(resolved)) {
     candidates.push(resolved.replace(/\.([cm]?)js$/, '.$1ts'));
   }
-  const matches = candidates.map(candidate => checkPathCase(candidate, namesByDir));
+  const matches = candidates.map(candidate => checkPathCase(candidate, baseDir, namesByDir));
   return matches.includes(false) && !matches.includes(true);
 }
 
@@ -190,7 +193,7 @@ export function scanOsRules(rootDir, walkResult, recon, opts = {}) {
       const guard = detectPlatformGuard(lines, idx, relative);
       const detail = { line: idx + 1, evidence: line, guard, ignored: parseInlineIgnores(original, lines[idx - 1]) };
       if (jsExt.test(file.ext)) for (const match of line.matchAll(imports)) {
-        if (hasImportCaseMismatch(file, match[1], namesByDir)) emit(relative, 'LINUX_IMPORT_CASE', 0,
+        if (hasImportCaseMismatch(file, match[1], walkResult.rootDir ?? path.resolve(rootDir), namesByDir)) emit(relative, 'LINUX_IMPORT_CASE', 0,
           '导入路径大小写不匹配', '使用文件系统中的准确名称', { ...detail, evidence: match[1] });
       }
       for (const [id, severity, pattern, title, recommendation, kind] of codeRules) {
