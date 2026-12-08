@@ -1,0 +1,2 @@
+# Exclude synthetic intentionally-buggy test fixtures from repo-level dogfood scans
+tests/fixtures/

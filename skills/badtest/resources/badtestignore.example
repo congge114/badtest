@@ -1,0 +1,13 @@
+# .badtestignore — Exclude paths or suppress specific badtest rules
+# Path patterns (relative POSIX globs or directory prefixes):
+# docs/examples/**
+# vendor/
+# fixtures/intentional-bug.js
+#
+# Rule suppressions (prefix with "rule:"):
+# rule:WIN_UNIX_CMD:scripts/mac-only-release.sh
+# rule:REL_HARDCODED_DEV_PATH:docs/tutorial.md
+#
+# Inline suppression inside any source file:
+#   // badtest-ignore: WIN_PATH_SEP (POSIX-only remote SFTP path)
+#   # badtest-ignore: PY_OPEN_NO_ENCODING (binary wrapper)

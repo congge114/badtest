@@ -1,0 +1,39 @@
+{
+  "name": "badtest",
+  "version": "0.1.0",
+  "description": "Adversarial pre-release QA and cross-platform (macOS/Windows/Linux) torture testing skill plugin.",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "author": "congge114 <https://github.com/congge114>",
+  "homepage": "https://github.com/congge114/badtest",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/congge114/badtest.git"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "badtest": "./skills/badtest/scripts/badtest.mjs"
+  },
+  "files": [
+    "plugin.json",
+    ".claude-plugin/plugin.json",
+    "README.md",
+    "LICENSE",
+    "assets/",
+    "agents/",
+    "rules/",
+    "skills/",
+    "install.sh",
+    "install.ps1",
+    "uninstall.sh",
+    "uninstall.ps1"
+  ],
+  "scripts": {
+    "test": "node --test tests/badtest.test.mjs",
+    "dogfood": "node skills/badtest/scripts/badtest.mjs all . --mode quick",
+    "check:syntax": "node --check skills/badtest/scripts/badtest.mjs"
+  }
+}

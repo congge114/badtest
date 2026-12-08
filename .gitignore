@@ -1,0 +1,13 @@
+.DS_Store
+Thumbs.db
+node_modules/
+coverage/
+.agy_codex_task.md
+badtest-report.md
+badtest-report.json
+.badtest-out/
+*.tgz
+*.log
+.env
+.env.*
+!.env.example

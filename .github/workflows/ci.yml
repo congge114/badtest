@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (Node 22)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run unit and integration tests
+        run: npm test
+      - name: Run badtest dogfood gate
+        run: node skills/badtest/scripts/badtest.mjs all . --mode standard --format summary --fail-on p1
+      - name: Check POSIX shell scripts
+        if: runner.os != 'Windows'
+        run: |
+          sh -n install.sh
+          sh -n uninstall.sh
+      - name: Check PowerShell scripts ASCII and smoke test installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node -e "const fs=require('fs');for(const f of ['install.ps1','uninstall.ps1']){if(/[^\x00-\x7f]/.test(fs.readFileSync(f,'utf8')))process.exit(1);}"
+          $base = Join-Path $env:RUNNER_TEMP ('badtest-ci-' + [guid]::NewGuid().ToString('N'))
+          $target = Join-Path $base 'badtest'
+          $foreign = Join-Path $base 'other'
+          try {
+            & .\install.ps1 -TargetDir $target
+            if (!(Test-Path (Join-Path $target 'rules\AGENTS.md'))) { throw 'Missing rules/AGENTS.md' }
+            if (!(Test-Path (Join-Path $target 'skills\badtest\SKILL.md'))) { throw 'Missing SKILL.md' }
+            & .\install.ps1 -TargetDir $target -Force
+            & .\uninstall.ps1 -TargetDir $target
+            if (Test-Path $target) { throw 'Uninstall did not remove target' }
+            New-Item -ItemType Directory -Force -Path $foreign | Out-Null
+            '{"name":"other-plugin"}' | Set-Content -LiteralPath (Join-Path $foreign 'plugin.json') -Encoding UTF8
+            $blocked = $false
+            try { & .\uninstall.ps1 -TargetDir $foreign } catch { $blocked = $true }
+            if (!$blocked) { throw 'uninstall.ps1 did not refuse foreign plugin' }
+          } finally {
+            if (Test-Path $base) { Remove-Item -LiteralPath $base -Recurse -Force }
+          }

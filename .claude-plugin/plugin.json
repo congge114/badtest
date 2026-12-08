@@ -1,0 +1,13 @@
+{
+  "name": "badtest",
+  "version": "0.1.0",
+  "description": "Adversarial pre-release QA and cross-platform (macOS/Windows/Linux) torture testing plugin for finding hidden bugs, foolproofing gaps, unimplemented claims, packaging leaks, and OS traps.",
+  "author": {
+    "name": "congge114",
+    "url": "https://github.com/congge114"
+  },
+  "homepage": "https://github.com/congge114/badtest",
+  "repository": "https://github.com/congge114/badtest",
+  "license": "MIT",
+  "skills": "./skills"
+}

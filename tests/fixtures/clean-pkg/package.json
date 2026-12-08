@@ -1,0 +1,9 @@
+{
+  "name": "clean-pkg",
+  "version": "1.0.0",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "files": ["index.mjs", "README.md", "LICENSE"],
+  "main": "./index.mjs"
+}

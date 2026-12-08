@@ -1,0 +1,18 @@
+{
+  "name": "badtest",
+  "displayName": "badtest",
+  "version": "0.1.0",
+  "description": "发布前对抗式 QA 与跨平台（macOS / Windows / Linux）暴力虐测插件：自动挖掘隐藏 Bug、防呆漏洞、未实现功能承诺、打包泄露与三端兼容陷阱，并输出证据驱动的 Go/No-Go 发布判决。",
+  "author": {
+    "name": "congge114",
+    "url": "https://github.com/congge114"
+  },
+  "homepage": "https://github.com/congge114/badtest",
+  "repository": "https://github.com/congge114/badtest",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "对当前项目做一次 standard 级发布前暴力测试并给出 Go/No-Go 报告",
+    "用 nuclear 模式全面虐测这个项目，重点查 Windows/Linux/macOS 隐藏坑和防呆",
+    "用 quick 模式快速扫描三端兼容风险、打包泄露与 README 承诺一致性"
+  ]
+}
