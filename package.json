@@ -1,6 +1,6 @@
 {
   "name": "badtest",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Adversarial pre-release QA and cross-platform (macOS/Windows/Linux) torture testing skill plugin.",
   "type": "module",
   "private": false,

@@ -140,7 +140,7 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 async function main(args) {
   const options = parseArgs(args);
   if (options.version) {
-    let version = '0.1.0';
+    let version = '0.1.1';
     for (const rel of ['../../../package.json', '../package.json']) {
       const candidate = fileURLToPath(new URL(rel, import.meta.url));
       if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) {

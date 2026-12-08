@@ -1,7 +1,7 @@
 {
   "name": "badtest",
   "displayName": "badtest",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "发布前对抗式 QA 与跨平台（macOS / Windows / Linux）暴力虐测插件：自动挖掘隐藏 Bug、防呆漏洞、未实现功能承诺、打包泄露与三端兼容陷阱，并输出证据驱动的 Go/No-Go 发布判决。",
   "author": {
     "name": "congge114",
