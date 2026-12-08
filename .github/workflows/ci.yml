@@ -3,12 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     name: ${{ matrix.os }} (Node 22)
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
