@@ -1,6 +1,6 @@
 {
   "name": "badtest",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Adversarial pre-release QA and cross-platform (macOS/Windows/Linux) torture testing plugin for finding hidden bugs, foolproofing gaps, unimplemented claims, packaging leaks, and OS traps.",
   "author": {
     "name": "congge114",

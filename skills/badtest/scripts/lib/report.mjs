@@ -59,18 +59,24 @@ export function computeVerdict(findings, recon, opts = {}) {
     ({ darwin: 'macos', win32: 'windows', linux: 'linux' }[recon.host?.platform ?? process.platform] || 'linux');
   const localChecks = sandbox?.checks ?? [];
   const sandboxEntrypoints = sandbox?.executedEntrypoints ?? [];
-  const executedFuzz = fuzz.filter(item => item.casesRun > 0);
-  const executedConfigTorture = configTorture.filter(item => item.casesRun > 0);
-  const executedLifecycle = lifecycle.filter(item => item.casesRun > 0);
+  const isBlockerOnly = item => item.blocker === true && item.passed === 0;
+  const wasExecuted = item => item.casesRun > 0 && !isBlockerOnly(item);
+  const executedFuzz = fuzz.filter(wasExecuted);
+  const executedConfigTorture = configTorture.filter(wasExecuted);
+  const executedLifecycle = lifecycle.filter(wasExecuted);
   const dynamicRuns = [...executedFuzz, ...executedConfigTorture, ...executedLifecycle];
-  const uncoveredEntrypoints = [...(sandbox?.skippedEntrypoints ?? []), ...extraSkipped];
+  const blockedRuns = [...fuzz, ...configTorture, ...lifecycle].filter(isBlockerOnly);
+  const containerNonBehavioral = sandbox?.container?.checks?.some(item => item.passed && item.behavioral !== true);
+  const uncoveredEntrypoints = [...(sandbox?.skippedEntrypoints ?? []), ...extraSkipped,
+    ...configTorture.flatMap(item => item.uncovered ?? [])];
   let allBehavioral = targetOs.length > 0;
-  let hasRuntimeEvidence = false;
+  let hasRuntimeEvidence = targetOs.includes('linux') && Boolean(containerNonBehavioral);
   let hasLocalFailureOrBlocker = false;
   const osMatrix = Object.fromEntries(targetOs.map((target) => {
     const checksOnOs = localChecks.filter(item => (item.hostOs ?? localOs) === target);
     const executedChecks = checksOnOs.filter(({ blocker }) => blocker !== true);
-    const localBlockers = checksOnOs.length - executedChecks.length;
+    const localBlockers = checksOnOs.length - executedChecks.length +
+      blockedRuns.filter(item => (item.hostOs ?? localOs) === target).length;
     const runsOnOs = dynamicRuns.filter(item => (item.hostOs ?? localOs) === target);
     const executedOnOs = Boolean(executedChecks.length || runsOnOs.length);
     const failedOnOs = executedChecks.some(({ passed }) => !passed) ||
@@ -80,7 +86,8 @@ export function computeVerdict(findings, recon, opts = {}) {
       name ? !isSyntaxOnly(name) : target === localOs && sandboxEntrypoints.some(entry => !isSyntaxOnly(entry)));
     const applicable = findings.filter(({ os }) => !os?.length || os.includes(target));
     const matrix = {
-      testedLocally: executedOnOs,
+      testedLocally: hasBehavioralOnOs,
+      syntaxCheckedLocally: executedOnOs && !hasBehavioralOnOs,
       testedInContainer: target === 'linux' && Boolean(sandbox?.container?.checks?.some(item =>
         item.passed && item.behavioral === true)),
       testedInCi: Boolean(opts.testedInCi?.includes(target)),
@@ -109,7 +116,9 @@ export function computeVerdict(findings, recon, opts = {}) {
     const row = osMatrix[target];
     return row.testedLocally || row.testedInContainer || row.testedInCi;
   });
-  const staticOrSimulatedOs = targetOs.filter(target => !nativeTestedOs.includes(target));
+  const syntaxOnlyOs = targetOs.filter(target => !nativeTestedOs.includes(target) &&
+    (osMatrix[target].syntaxCheckedLocally || (target === 'linux' && containerNonBehavioral)));
+  const staticOrSimulatedOs = targetOs.filter(target => !nativeTestedOs.includes(target) && !syntaxOnlyOs.includes(target));
   const executedEntrypoints = [...new Set([
     ...sandboxEntrypoints, ...executedFuzz.map(({ target }) => 'fuzz:' + target),
     ...executedConfigTorture.map(({ target }) => 'config-torture:' + target),
@@ -121,7 +130,7 @@ export function computeVerdict(findings, recon, opts = {}) {
   }
   const level = !hasRuntimeEvidence && !executedEntrypoints.length ? 'STATIC_ONLY' :
     !allBehavioral || uncoveredEntrypoints.length ? 'PARTIAL' : 'FULL';
-  const coverage = { level, nativeTestedOs, staticOrSimulatedOs, executedEntrypoints, uncoveredEntrypoints };
+  const coverage = { level, nativeTestedOs, syntaxOnlyOs, staticOrSimulatedOs, executedEntrypoints, uncoveredEntrypoints };
 
   let verdict = 'GO (CLEAN)';
   const gateBlocked = findings.some(({ severity, status, confidence: certainty }) =>
@@ -220,7 +229,8 @@ export function renderMarkdownReport(reportData) {
     ['P0', 'P1', 'P2', 'P3'].map((k) => k + ' ' + counts[k]).join(' · '), '',
     '## 验证覆盖度', '',
     '- 覆盖级别 · ' + coverage.level,
-    '- 真机/容器实测平台 · ' + list(coverage.nativeTestedOs),
+    '- 功能实测平台（真机/容器/CI） · ' + list(coverage.nativeTestedOs),
+    '- 仅语法检查平台 · ' + list(coverage.syntaxOnlyOs ?? []),
     '- 仅静态/模拟平台 · ' + list(coverage.staticOrSimulatedOs),
     '- 已运行入口 · ' + list(coverage.executedEntrypoints),
     '- 未覆盖关键入口' + (coverage.uncoveredEntrypoints.length ? '' : ' · 无'),
@@ -256,6 +266,11 @@ export function renderMarkdownReport(reportData) {
   for (const item of fuzz) lines.push('- ' + markdownValue(item.target) + ' · ' + item.passed + '/' + item.casesRun + ' 项通过。');
   for (const item of configTorture) {
     lines.push('- 配置测试 ' + markdownValue(item.target) + ' · ' + item.passed + '/' + item.casesRun + ' 项通过。');
+    const levels = { 'per-instance': '逐实例核对', 'modified-only': '仅文件变化', 'integrity-only': '仅 JSON 完整性' };
+    for (const check of item.configIntegrity ?? []) {
+      const level = levels[check.verificationLevel];
+      if (level) lines.push('  - ' + markdownValue(check.file) + ' · ' + level);
+    }
   }
   for (const item of lifecycle) {
     lines.push('- 生命周期测试 ' + markdownValue(item.target) + ' · ' + item.passed + '/' + item.casesRun + ' 轮通过。');

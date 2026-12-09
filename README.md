@@ -63,8 +63,10 @@ node skills/badtest/scripts/badtest.mjs all . --mode standard --format summary
 - `--config-file <a,b>` 指定沙箱内的相对配置路径，`--forensics-dir <dir>` 保存超时诊断。未指定诊断目录时使用 `--out`。
 - `--allow-graceful-reject` 允许配置恢复场景以非零退出码拒绝输入，要求 stderr 提供提示且无原始异常堆栈。
 - `--expect-write` 要求并发保存实际更新 JSON 配置。
+- `--expect-write-key <模板,...>`（配置项 `expectWriteKeys`）逐实例核对并发写入。模板必须包含 `{id}`，例如 `writes.{id}` 或 `runs.{id}.ids[]`。
+- `--allow-env <变量,...>`（配置项 `allowEnv`）允许额外的环境变量传入子进程。用户目录和临时目录仍位于沙箱内。
 - `--container`（本机 CLI 模糊测试需要 `--allow-host-fuzz`）、`--no-exec`（跳过本机模糊测试、配置测试、生命周期测试、pytest 与验证命令）、`--keep-sandbox`、`--timeout <ms>` 控制隔离运行。
-- `--extra <json>` 合并语义发现，`--fail-on p0|p1|none` 设置退出门槛。
+- `--extra <json>` 合并语义发现，`--fail-on p0|p1|none` 设置严格 CI 退出门槛（只要达到对应严重度即返回退出码 `2`，不区分置信度；报告内的 `gateBlocked` 仅在实测或高置信度 `P0` 时为 `true`）。
 - `--help` / `-h` 查看帮助，`--version` / `-v` 查看版本。
 
 ## 审计流程与放行
@@ -75,6 +77,6 @@ node skills/badtest/scripts/badtest.mjs all . --mode standard --format summary
 
 需要在 `all --mode standard` 中自动运行配置测试时，配置 `configFiles`，并提供 `startCmd` 或保留可检测的 JavaScript bin 入口。配置 `lifecycleCmd` 可自动复测启动命令。[badtest.json.example](./skills/badtest/resources/badtest.json.example)
 
-发布判决分为四档：**`NO-GO (BLOCKED)`**（存在高置信度/实测 `P0`）、**`CONDITIONAL GO (RISKY)`**（存在 `P1`）、**`GO (WITH WARNINGS)`**（存在 `P2`/`P3` 或未实测目标 OS）、**`GO (CLEAN)`**（零缺陷且三端均已验证/CI 覆盖）。详见[报告模板](./skills/badtest/references/report-template.md)。
+发布判决分为四档：**`NO-GO (BLOCKED)`**（存在高置信度/实测 `P0`，`gateBlocked=true`）、**`CONDITIONAL GO (RISKY)`**（存在中/低置信度静态 `P0` 或任意 `P1`）、**`GO (WITH WARNINGS)`**（存在 `P2`/`P3` 或未实测目标 OS）、**`GO (CLEAN)`**（零缺陷且三端均已功能实测/CI 覆盖）。详见[报告模板](./skills/badtest/references/report-template.md)。
 
 [LICENSE](./LICENSE)

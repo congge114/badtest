@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fatalSignals, runCase } from './fuzz-cli.mjs';
-import { makeFinding } from './utils.mjs';
+import { buildIsolatedEnv, makeFinding } from './utils.mjs';
 
 const hostOs = { darwin: 'macos', win32: 'windows', linux: 'linux' }[process.platform] || 'linux';
 
@@ -18,9 +18,10 @@ export async function runLifecycle(cmd, baseArgs = [], opts = {}) {
   const findings = [];
   const forensics = [];
   let failed = 0;
-  const add = (ruleId, severity, category, title, evidence, capture) => {
+  let spawnErrors = 0;
+  const add = (ruleId, severity, category, title, evidence, capture, status = 'VERIFIED_FAIL') => {
     const finding = makeFinding({
-      ruleId, severity, category, title, evidence, status: 'VERIFIED_FAIL',
+      ruleId, severity, category, title, evidence, status,
       confidence: 'HIGH', os: [hostOs], file: target,
     });
     findings.push(capture ? { ...finding, forensics: capture } : finding);
@@ -28,17 +29,7 @@ export async function runLifecycle(cmd, baseArgs = [], opts = {}) {
 
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'badtest-life-'));
   try {
-    const env = {};
-    for (const name of ['PATH', 'Path', 'SystemRoot', 'PATHEXT', 'LANG', 'TERM', 'ComSpec']) {
-      if (process.env[name] !== undefined) env[name] = process.env[name];
-    }
-    for (const [name, dir] of Object.entries({
-      HOME: 'home', USERPROFILE: 'home', XDG_CONFIG_HOME: 'config',
-      APPDATA: 'appdata', LOCALAPPDATA: 'localappdata', TMPDIR: 'tmp', TEMP: 'tmp', TMP: 'tmp',
-    })) {
-      env[name] = path.join(cwd, dir);
-      fs.mkdirSync(env[name], { recursive: true });
-    }
+    const env = buildIsolatedEnv(cwd, opts.allowEnv);
 
     for (let round = 1; round <= repeat && !signal?.aborted; round++) {
       const outcome = await runCase(command, baseArgs, {
@@ -51,8 +42,15 @@ export async function runLifecycle(cmd, baseArgs = [], opts = {}) {
         stdoutTail: stdout.slice(-512), stderrTail: stderr.slice(-512), forensicsPath: capture?.artifactPath ?? null,
       });
       if (capture) forensics.push(capture);
-      if (timedOut || spawnError || exitSignal || code !== 0) failed++;
+      if (spawnError) spawnErrors++;
+      else if (timedOut || exitSignal || code !== 0) failed++;
       if (signal?.aborted) break;
+      if (spawnError) {
+        add('LIFECYCLE_CMD_UNAVAILABLE', 'P2-Major', 'FOOLPROOF', '生命周期命令不可用',
+          spawnError + ' · ' + command, null, 'CAPABILITY_BLOCKER');
+        if (['ENOENT', 'EACCES'].includes(spawnError)) break;
+        continue;
+      }
       if (timedOut) {
         add('LIFECYCLE_HANG', 'P1-Critical', 'FOOLPROOF', '生命周期运行超时',
           '第 ' + round + ' 轮超过 ' + timeoutMs + 'ms', capture);
@@ -64,20 +62,23 @@ export async function runLifecycle(cmd, baseArgs = [], opts = {}) {
           '第 ' + round + ' 轮 · 意外信号 ' + exitSignal);
       }
     }
+    const executed = rounds.length - spawnErrors;
+    const passed = executed - failed;
     if (!signal?.aborted && failed > 0) {
-      const evidence = (rounds.length - failed) + '/' + repeat + ' 轮通过';
-      if (failed === repeat) {
+      const evidence = passed + '/' + executed + ' 轮通过';
+      if (!passed) {
         add('LIFECYCLE_FAILED', 'P1-Critical', 'BUG', '生命周期运行全部失败', evidence);
       } else {
         add('CLI_FLAKY_FAILURE', 'P1-Critical', 'BUG', '生命周期运行间歇性失败', evidence);
       }
     }
-    if (forensicsDir && failed > 0) {
+    if (forensicsDir && failed + spawnErrors > 0) {
       fs.mkdirSync(forensicsDir, { recursive: true });
       const file = path.join(forensicsDir, 'lifecycle-rounds-' + safeLabel + '.json');
       fs.writeFileSync(file, JSON.stringify(rounds, null, 2) + '\n');
     }
-    return { target, hostOs, mode, repeat, casesRun: rounds.length, passed: rounds.length - failed, failed, findings, rounds, forensics };
+    return { target, hostOs, mode, repeat, casesRun: rounds.length, passed, failed: failed + spawnErrors, spawnErrors,
+      blocker: spawnErrors > 0, findings, rounds, forensics };
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

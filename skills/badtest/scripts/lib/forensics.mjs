@@ -8,36 +8,65 @@ const secretAssignment = /(--[\w-]*(?:token|api[-_]?key|password|passwd|secret|c
 const sanitizeDiagnostics = (text) => sanitizeOutput(text)
   .replace(secretAssignment, (_match, key, value) => key + maskSecret(value));
 
+function skippedProbe(command, reason, available = false) {
+  return { command, available, ok: false, exitCode: null, signal: null, timedOut: false, error: null, reason };
+}
+
+function probeDetailed(cmd, args, timeout = 1500) {
+  const command = [cmd, ...args].join(' ');
+  const run = runCmdSync(cmd, args, { timeout, shell: false, killSignal: 'SIGKILL', windowsHide: true });
+  const error = run.error ? sanitizeDiagnostics(run.error.code || run.error.message) : null;
+  const available = error !== 'ENOENT' && error !== 'EACCES';
+  const detail = sanitizeDiagnostics(run.stderr || run.stdout).trim().slice(0, 300);
+  let reason = null;
+  if (error === 'ENOENT') reason = '命令 ' + cmd + ' 不可用';
+  else if (run.timedOut) reason = '命令执行超时（' + timeout + 'ms）';
+  else if (!run.ok) reason = (error || run.signal || 'exit=' + run.status) + (detail ? ': ' + detail : '');
+  else if (!run.stdout.trim()) reason = 'exit=0: ' + (detail || '命令未输出诊断信息');
+  return { stdout: run.stdout, probe: {
+    command, available, ok: run.ok, exitCode: run.status, signal: run.signal, timedOut: run.timedOut, error, reason,
+  } };
+}
+
 export function captureHangForensics(pid, opts = {}) {
+  const windows = process.platform === 'win32';
+  const canSample = process.platform === 'darwin';
+  const sampleCommand = 'sample ' + pid + ' 1 -mayDie';
   const result = {
     capturedAt: new Date().toISOString(), pid, platform: process.platform,
     processTree: '', openPorts: '', stackSummary: '', lastStdout: '', lastStderr: '',
     actionLog: [], artifactPath: null,
+    probes: {
+      processTree: skippedProbe(windows ? 'tasklist' : 'ps', '未采集进程列表'),
+      openPorts: skippedProbe(windows ? 'netstat' : 'lsof', '未采集监听端口'),
+      stack: skippedProbe(sampleCommand, !canSample ? '当前平台不支持 sample 堆栈采样' :
+        !opts.captureSample ? 'captureSample 未启用' : '缺少有效的进程 PID', canSample && commandExists('sample')),
+    },
   };
-  const probe = (cmd, args, timeout = 1500) => runCmdSync(cmd, args, {
-    timeout, shell: false, killSignal: 'SIGKILL',
-  }).stdout ?? '';
+  const capture = (key, command, args, timeout) => {
+    const { stdout, probe } = probeDetailed(command, args, timeout);
+    result.probes[key] = probe;
+    return stdout;
+  };
   try {
     result.lastStdout = sanitizeDiagnostics(opts.lastStdout).slice(-4096);
     result.lastStderr = sanitizeDiagnostics(opts.lastStderr).slice(-4096);
     result.actionLog = (opts.actionLog ?? []).map(sanitizeOutput);
     if (Number.isSafeInteger(pid) && pid > 0) {
       const id = String(pid);
-      if (process.platform === 'win32') {
-        result.processTree = sanitizeDiagnostics(probe('tasklist', ['/FI', 'PID eq ' + id, '/V']));
-        result.openPorts = probe('netstat', ['-ano']).split(/\r?\n/)
+      if (windows) {
+        result.processTree = sanitizeDiagnostics(capture('processTree', 'tasklist', ['/FI', 'PID eq ' + id, '/V']));
+        result.openPorts = capture('openPorts', 'netstat', ['-ano']).split(/\r?\n/)
           .filter((line) => line.trim().split(/\s+/).at(-1) === id).join('\n');
       } else {
-        const tree = probe('ps', ['-o', 'pid,ppid,stat,command', '-ax']).split(/\r?\n/);
+        const tree = capture('processTree', 'ps', ['-o', 'pid,ppid,stat,command', '-ax']).split(/\r?\n/);
         result.processTree = sanitizeDiagnostics(tree.filter((line, index) => {
           const [processId, parentId] = line.trim().split(/\s+/, 2);
           return index === 0 || processId === id || parentId === id;
         }).join('\n'));
-        if (commandExists('lsof')) {
-          result.openPorts = probe('lsof', ['-nP', '-a', '-p', id, '-iTCP', '-sTCP:LISTEN']);
-        }
-        if (process.platform === 'darwin' && opts.captureSample && commandExists('sample')) {
-          result.stackSummary = sanitizeOutput(probe('sample', [id, '1', '-mayDie'], 2500)
+        result.openPorts = capture('openPorts', 'lsof', ['-nP', '-a', '-p', id, '-iTCP', '-sTCP:LISTEN']);
+        if (canSample && opts.captureSample) {
+          result.stackSummary = sanitizeDiagnostics(capture('stack', 'sample', [id, '1', '-mayDie'], 2500)
             .split(/\r?\n/).filter((line) => line.trim()).slice(0, 40).join('\n'));
         }
       }
@@ -61,7 +90,8 @@ export function captureHangForensics(pid, opts = {}) {
       fs.mkdirSync(opts.forensicsDir, { recursive: true });
       const details = Object.entries(result)
         .filter(([key]) => key !== 'artifactPath')
-        .map(([key, value]) => key + '\n' + (Array.isArray(value) ? value.join('\n') : value));
+        .map(([key, value]) => key + '\n' + (key === 'probes' ? JSON.stringify(value, null, 2) :
+          Array.isArray(value) ? value.join('\n') : value));
       fs.writeFileSync(file, details.join('\n\n') + '\n', { mode: 0o600, flag: 'wx' });
       result.artifactPath = file;
     }

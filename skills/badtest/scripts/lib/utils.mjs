@@ -4,6 +4,29 @@ import { spawnSync } from 'node:child_process';
 
 export const toPosix = value => value.replaceAll('\\', '/');
 
+export const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+export function buildIsolatedEnv(baseDir, allowEnv = []) {
+  const safeKeys = ['PATH', 'Path', 'SystemRoot', 'PATHEXT', 'ComSpec', 'WINDIR', 'OS', 'SystemDrive',
+    'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TZ',
+    'VIRTUAL_ENV', 'CONDA_PREFIX', 'PYTHONIOENCODING', 'SSL_CERT_FILE', 'SSL_CERT_DIR'];
+  const directories = {
+    HOME: 'home', USERPROFILE: 'home', XDG_CONFIG_HOME: 'config',
+    APPDATA: 'appdata', LOCALAPPDATA: 'localappdata', TMPDIR: 'tmp', TEMP: 'tmp', TMP: 'tmp',
+  };
+  const env = Object.create(null);
+  for (const name of new Set([...safeKeys, ...allowEnv])) {
+    if (typeof name !== 'string' || !envNamePattern.test(name)) continue;
+    const directoryKey = process.platform === 'win32' ? name.toUpperCase() : name;
+    if (!Object.hasOwn(directories, directoryKey) && process.env[name] !== undefined) env[name] = process.env[name];
+  }
+  for (const [name, directory] of Object.entries(directories)) {
+    env[name] = path.resolve(baseDir, directory);
+    fs.mkdirSync(env[name], { recursive: true });
+  }
+  return env;
+}
+
 export function safeReadText(absPath, maxBytes = 1048576) {
   const result = { ok: false, text: '', truncated: false, isBinary: false, hasBom: false, eol: 'none' };
   let fd;

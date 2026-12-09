@@ -8,17 +8,19 @@ import { loadBadtestIgnore, walkRepo } from './lib/fs-walk.mjs';
 import { fuzzCli } from './lib/fuzz-cli.mjs';
 import { runLifecycle } from './lib/lifecycle.mjs';
 import { isRelativeCommand, parseVerifyCommand, runPreflight } from './lib/preflight.mjs';
-import { runRecon } from './lib/recon.mjs';
+import { readProjectConfig, runRecon } from './lib/recon.mjs';
 import { buildReportData, deduplicateFindings, normalizeSeverity, renderMarkdownReport, writeReports } from './lib/report.mjs';
 import { scanOsRules } from './lib/rules-os.mjs';
 import { scanReleaseRules } from './lib/rules-release.mjs';
 import { runSandbox } from './lib/sandbox.mjs';
-import { commandExists } from './lib/utils.mjs';
+import { commandExists, envNamePattern } from './lib/utils.mjs';
 
 const commands = ['recon', 'preflight', 'claims', 'scan', 'fuzz', 'config-torture', 'lifecycle', 'sandbox', 'report', 'all'];
 const systems = ['macos', 'windows', 'linux'];
 const valueFlags = new Set(['mode', 'os', 'out', 'format', 'cmd', 'args', 'input', 'extra', 'timeout',
-  'fail-on', 'verify-cmd', 'config-file', 'repeat', 'forensics-dir']);
+  'fail-on', 'verify-cmd', 'config-file', 'repeat', 'forensics-dir', 'allow-env', 'expect-write-key']);
+const hostOs = { darwin: 'macos', win32: 'windows', linux: 'linux' }[process.platform] || 'linux';
+const noExecReason = '已指定 --no-exec';
 const booleanFlags = new Map([
   ['--help', 'help'], ['-h', 'help'], ['--version', 'version'], ['-v', 'version'],
   ['--container', 'container'], ['--keep-sandbox', 'keepSandbox'],
@@ -52,6 +54,8 @@ const help = `用法  badtest <子命令> [目录] [选项]
   --repeat <1..50>     重复运行启动命令（lifecycle 默认 5 轮）
   --allow-graceful-reject  配置恢复时允许带错误提示的非零退出
   --expect-write       要求并发保存实际更新配置
+  --expect-write-key <模板>  逐实例核对并发写入，逗号分隔且每项包含 {id}
+  --allow-env <变量>     允许子进程继承指定变量，逗号分隔
   --forensics-dir <目录>  保存超时进程的诊断
   --input <JSON 文件>  --extra <发现列表 JSON 文件>
   --container  --keep-sandbox  --timeout <毫秒>
@@ -111,7 +115,12 @@ function parseArgs(args) {
   }
   if (flags.args && !flags.cmd) throw new Error('--args 需要同时指定 --cmd。');
   if (!directory) throw new Error('目录不能为空。');
-  return { ...flags, command, directory, mode, format, targetOs, hasExplicitOs, failOn, timeoutMs, repeat };
+  const allowEnv = flags['allow-env']?.split(',').map(name => name.trim()) ?? [];
+  if (allowEnv.some(name => !envNamePattern.test(name))) throw new Error('--allow-env 必须包含有效的环境变量名。');
+  const expectWriteKeys = flags['expect-write-key']?.split(',').map(key => key.trim()) ?? [];
+  if (expectWriteKeys.some(key => !key.includes('{id}'))) throw new Error('--expect-write-key 的每个模板必须包含 {id}。');
+  return { ...flags, command, directory, mode, format, targetOs, hasExplicitOs, failOn, timeoutMs, repeat,
+    allowEnv, expectWriteKeys };
 }
 
 function resolveCommandAndArgs(rootDir, cmd, rawArgs) {
@@ -132,11 +141,11 @@ function resolveEntrypoint(rootDir, options, configuredCommand) {
 }
 
 function configEntrypoint(rootDir, recon, options) {
-  for (const entry of [resolveEntrypoint(rootDir, options), resolveEntrypoint(rootDir, {}, recon.projectConfig?.data?.startCmd)]) {
-    if (entry && (path.isAbsolute(entry.cmd)
-      ? fs.statSync(entry.cmd, { throwIfNoEntry: false })?.isFile()
-      : !isRelativeCommand(entry.cmd) && commandExists(entry.cmd))) return entry;
-  }
+  if (options.cmd) return resolveEntrypoint(rootDir, options);
+  const entry = resolveEntrypoint(rootDir, {}, recon.projectConfig?.data?.startCmd);
+  if (entry && (path.isAbsolute(entry.cmd)
+    ? fs.statSync(entry.cmd, { throwIfNoEntry: false })?.isFile()
+    : !isRelativeCommand(entry.cmd) && commandExists(entry.cmd))) return entry;
   const bin = recon.entrypoints?.bins?.find((file) =>
     /\.[cm]?js$/i.test(file) && fs.statSync(path.resolve(rootDir, file), { throwIfNoEntry: false })?.isFile());
   return bin ? { ...resolveCommandAndArgs(rootDir, process.execPath, [bin]), label: bin } : null;
@@ -175,7 +184,7 @@ function printResult(data, options, isReport) {
     const { counts, verdict, score, coverage } = data;
     console.log(verdict + ' · ' + score + '/100 · ' +
       ['P0', 'P1', 'P2', 'P3'].map((severity) => severity + '=' + counts[severity]).join(' ') +
-      ` · 覆盖=${coverage.level} [实测:${coverage.nativeTestedOs.join(',') || '无'} | 未实测:${coverage.staticOrSimulatedOs.join(',') || '无'}]`);
+      ` · 覆盖=${coverage.level} [实测:${coverage.nativeTestedOs.join(',') || '无'} | 仅语法:${coverage.syntaxOnlyOs.join(',') || '无'} | 未实测:${coverage.staticOrSimulatedOs.join(',') || '无'}]`);
   }
 }
 
@@ -190,7 +199,7 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 async function main(args) {
   const options = parseArgs(args);
   if (options.version) {
-    let version = '0.3.0';
+    let version = '0.4.0';
     for (const rel of ['../../../package.json', '../package.json']) {
       const candidate = fileURLToPath(new URL(rel, import.meta.url));
       if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) {
@@ -224,21 +233,38 @@ async function main(args) {
   const testedInCi = reportInput?.testedInCi ??
     Object.entries(reportInput?.osMatrix ?? {}).filter(([, row]) => row?.testedInCi).map(([target]) => target);
 
+  const extraSkipped = [];
+  if (options.noExec && ['fuzz', 'config-torture', 'lifecycle'].includes(command)) {
+    const output = { target: options.cmd ? path.basename(options.cmd) : rootDir, hostOs, mode, casesRun: 0, passed: 0,
+      skipped: true, reason: noExecReason, findings: [], forensics: [] };
+    if (command === 'config-torture') Object.assign(output, { configIntegrity: [], uncovered: [] });
+    else output.rounds = [];
+    extraSkipped.push({ entry: command, reason: noExecReason });
+    const report = options.format === 'md' || options.format === 'summary';
+    printResult(report ? buildReportData({ recon: {}, mode, targetOs, extraSkipped,
+      [{ fuzz: 'fuzz', 'config-torture': 'configTorture', lifecycle: 'lifecycle' }[command]]: [output],
+    }) : output, options, false);
+    return;
+  }
+
   const explicitCli = ['fuzz', 'lifecycle'].includes(command) && options.cmd;
   const walk = explicitCli || (command === 'report' && input?.recon) ? null : walkRepo(rootDir);
-  const recon = explicitCli ? {} : command === 'report' && input?.recon ? input.recon : runRecon(rootDir, walk);
+  const recon = explicitCli ? { projectConfig: readProjectConfig(rootDir) } :
+    command === 'report' && input?.recon ? input.recon : runRecon(rootDir, walk);
   const verifyCmd = options['verify-cmd'];
   const preflight = command === 'all' || command === 'preflight' ? runPreflight(rootDir, recon, { verifyCmd }) :
     command === 'report' ? input?.preflight ?? null : null;
-  const fuzzOptions = { mode, timeoutMs, signal: controller.signal, repeat: options.repeat,
+  const projectConfig = recon.projectConfig?.data;
+  const allowEnv = [...new Set([...(projectConfig?.allowEnv ?? []), ...options.allowEnv])];
+  const expectWriteKeys = [...new Set([projectConfig?.expectWriteKeys ?? [], options.expectWriteKeys].flat())];
+  const fuzzOptions = { mode, timeoutMs, signal: controller.signal, repeat: options.repeat, allowEnv,
     forensicsDir: options['forensics-dir'] || options.out || null };
   const sandboxOptions = { mode, timeoutMs, useContainer: options.container, keepSandbox: options.keepSandbox,
-    verifyCmd, noExec: options.noExec, preflight };
+    verifyCmd, noExec: options.noExec, preflight, allowEnv };
   const findings = [...inputFindings, ...extra];
   let claims = command === 'report' ? input?.claims ?? [] : [];
   let fuzz = command === 'report' ? input?.fuzz ?? [] : [];
   const configTorture = command === 'report' ? input?.configTorture ?? [] : [];
-  const extraSkipped = [];
   const lifecycle = command === 'report' ? input?.lifecycle ?? [] : [];
   let sandbox = command === 'report' ? input?.sandbox ?? null : null;
   let output = command === 'preflight' ? preflight : recon;
@@ -257,14 +283,21 @@ async function main(args) {
     sandbox = await runSandbox(rootDir, recon, sandboxOptions);
     output = sandbox;
   }
+  const configFiles = options['config-file']?.split(',').map((file) => file.trim()) ?? projectConfig?.configFiles;
+  const jsBins = () => (recon.entrypoints?.bins ?? []).filter((file) =>
+    /\.[cm]?js$/i.test(file) && fs.statSync(path.resolve(rootDir, file), { throwIfNoEntry: false })?.isFile());
+  if (command === 'all' && options.noExec) {
+    if (jsBins().length) extraSkipped.push({ entry: 'fuzz', reason: noExecReason });
+    if (configFiles?.length) extraSkipped.push({ entry: 'config-torture', reason: noExecReason });
+    if (projectConfig?.lifecycleCmd) extraSkipped.push({ entry: 'lifecycle', reason: noExecReason });
+  }
   if (command === 'fuzz') {
     if (options.cmd) {
       const entry = resolveEntrypoint(rootDir, options);
       fuzz = [await fuzzCli(entry.cmd, entry.args, fuzzOptions)];
       output = fuzz[0];
     } else {
-      const bins = (recon.entrypoints?.bins ?? []).filter((file) =>
-        /\.[cm]?js$/i.test(file) && fs.statSync(path.resolve(rootDir, file), { throwIfNoEntry: false })?.isFile());
+      const bins = jsBins();
       if (!bins.length) throw new Error('未检测到可执行的 JS bin 入口，请通过 --cmd <命令> 指定。');
       for (const file of bins) {
         if (controller.signal.aborted) return;
@@ -276,23 +309,18 @@ async function main(args) {
       output = fuzz.length === 1 ? fuzz[0] : fuzz;
     }
   } else if (command === 'all' && mode !== 'quick' && !options.noExec && (!options.container || options.allowHostFuzz)) {
-    for (const file of recon.entrypoints?.bins ?? []) {
+    for (const file of jsBins()) {
       if (controller.signal.aborted) return;
-      const absolute = path.resolve(rootDir, file);
-      if (/\.[cm]?js$/i.test(file) && fs.statSync(absolute, { throwIfNoEntry: false })?.isFile()) {
-        const entry = resolveCommandAndArgs(rootDir, process.execPath, [file]);
-        fuzz.push(await fuzzCli(entry.cmd, entry.args, {
-          ...fuzzOptions, label: file, expectedVersion: recon.version ?? null,
-        }));
-      }
+      const entry = resolveCommandAndArgs(rootDir, process.execPath, [file]);
+      fuzz.push(await fuzzCli(entry.cmd, entry.args, {
+        ...fuzzOptions, label: file, expectedVersion: recon.version ?? null,
+      }));
     }
   }
 
-  const projectConfig = recon.projectConfig?.data;
   const configuredTimeout = projectConfig?.timeoutMs;
   const projectTimeout = Number.isInteger(configuredTimeout) && configuredTimeout >= 1 &&
     configuredTimeout <= 2147483647 ? configuredTimeout : undefined;
-  const configFiles = options['config-file']?.split(',').map((file) => file.trim()) ?? projectConfig?.configFiles;
   if (command === 'config-torture' ||
       (command === 'all' && mode !== 'quick' && !options.noExec && configFiles?.length)) {
     const entry = configEntrypoint(rootDir, recon, options);
@@ -303,7 +331,7 @@ async function main(args) {
     if (entry && !controller.signal.aborted) {
       output = await tortureConfig(entry.cmd, entry.args, {
         ...fuzzOptions, timeoutMs: timeoutMs ?? projectTimeout, configFiles, label: entry.label, sourceRoot: rootDir,
-        expectWrite: Boolean(options['expect-write'] || projectConfig?.expectWrite),
+        expectWrite: Boolean(options['expect-write'] || projectConfig?.expectWrite), expectWriteKeys,
         allowGracefulReject: Boolean(options['allow-graceful-reject'] || projectConfig?.allowGracefulReject),
       });
       configTorture.push(output);

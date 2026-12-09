@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { loadBadtestIgnore, isRuleSuppressed } from './fs-walk.mjs';
 import { isRelativeCommand, parseVerifyCommand } from './preflight.mjs';
-import { makeFinding, readJsonSafe, safeReadText, toPosix } from './utils.mjs';
+import { buildIsolatedEnv, makeFinding, readJsonSafe, safeReadText, toPosix } from './utils.mjs';
 
 const hostOs = { darwin: 'macos', win32: 'windows', linux: 'linux' }[process.platform] || 'linux';
 const excluded = new Set(['.git', 'node_modules', '.badtest-out', 'dist', 'build', 'coverage', '.venv', 'venv', 'target']);
@@ -75,7 +75,8 @@ export async function runSandbox(rootDir, recon, opts = {}) {
       rootCause: title, recommendation,
     }));
   };
-  const run = (command, args, duration = timeout, env = process.env, workdir = copy) => spawnSync(command, args, {
+  const isolatedEnv = buildIsolatedEnv(tempDir, opts.allowEnv);
+  const run = (command, args, duration = timeout, env = isolatedEnv, workdir = copy) => spawnSync(command, args, {
     cwd: workdir, encoding: 'utf8', shell: false, windowsHide: true,
     timeout: duration, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, env,
   });
@@ -100,10 +101,10 @@ export async function runSandbox(rootDir, recon, opts = {}) {
     if (manifest && manifest.private !== true && recon.tooling?.hasNpm) {
       const npmCache = path.join(tempDir, 'npm-cache');
       const args = ['pack', '--dry-run', '--json', '--ignore-scripts'];
-      const env = { ...process.env, npm_config_cache: npmCache };
+      const env = { ...isolatedEnv, npm_config_cache: npmCache };
       let packed;
       if (process.platform === 'win32') {
-        packed = run(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd ' + args.join(' ')], timeout, env);
+        packed = run(env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd ' + args.join(' ')], timeout, env);
       } else {
         packed = run('npm', args, timeout, env);
       }
@@ -215,9 +216,6 @@ export async function runSandbox(rootDir, recon, opts = {}) {
     const { pythonBin, hasPytest, pytestCmd } = recon.tooling ?? {};
     const [pytestBin, ...pytestArgs] = Array.isArray(pytestCmd) ? pytestCmd :
       hasPytest && pythonBin ? [pythonBin, '-m', 'pytest'] : [];
-    const home = path.join(tempDir, 'home');
-    fs.mkdirSync(home, { recursive: true });
-    const isolatedEnv = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home };
     const skipExecution = opts.noExec ? '已指定 --no-exec' : opts.mode === 'quick' ? 'quick 模式跳过动态测试' : null;
     if (recon.languages?.includes('Python') || pythonMains.length || pythonTests.length) {
       const pyFiles = files.filter(file => file.endsWith('.py')).map(file => path.relative(copy, file));
@@ -260,13 +258,24 @@ export async function runSandbox(rootDir, recon, opts = {}) {
           const pytestTimeout = opts.timeoutMs ?? Math.max(timeout, 120000);
           const tested = run(pytestBin, [...pytestArgs, '-q', '--basetemp', path.join(tempDir, 'pytest-tmp')],
             pytestTimeout, isolatedEnv);
-          execute('pytest');
-          const check = { name: 'pytest', passed: tested.status === 0 };
+          const output = [tested.stdout, tested.stderr].join('\n');
+          const isEmpty = tested.status === 5 || (tested.status !== 0 && /no tests ran|collected 0 items/i.test(output));
+          const collectedMatch = /\bcollected\s+(\d+)\s+items?\b/i.exec(output);
+          const summaryCounts = [...output.matchAll(/\b(\d+)\s+(?:passed|failed|errors?|skipped|xfailed|xpassed)\b/gi)];
+          const collected = isEmpty ? 0 : collectedMatch ? Number(collectedMatch[1])
+            : summaryCounts.length ? summaryCounts.reduce((sum, match) => sum + Number(match[1]), 0) : null;
+          const check = { name: 'pytest', passed: tested.status === 0, exitCode: tested.status, collected };
           result.checks.push(check);
           if (!check.passed) {
             check.reason = processTail(tested);
-            const output = [tested.stdout, tested.stderr].join('\n');
-            if (tested.error?.code === 'ETIMEDOUT') {
+            if (isEmpty) {
+              check.blocker = true;
+              check.empty = true;
+              check.reason = `pytest 未收集到任何测试用例 (exit ${tested.status})`;
+              skip('pytest', `未收集到任何测试用例（pytest exit ${tested.status}）`);
+              add('TEST_SUITE_EMPTY', 'P2-Major', 'FOOLPROOF', 'pytest 未收集到任何测试用例', pythonTests[0],
+                check.reason, 'python -m pytest -q', '检查 pytest 的用例命名和收集配置', 'CAPABILITY_BLOCKER');
+            } else if (tested.error?.code === 'ETIMEDOUT') {
               check.blocker = true;
               add('TEST_SUITE_TIMEOUT', 'P1-Critical', 'FOOLPROOF', 'pytest 执行超时', pythonTests[0],
                 `超过 ${pytestTimeout}ms 未完成`, 'badtest all . --timeout 180000',
@@ -280,6 +289,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
                 check.reason, 'python -m pytest -q', '修复失败测试后重新运行');
             }
           }
+          if (!check.blocker) execute('pytest');
         }
       }
     }
@@ -360,7 +370,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
       const command = engine === 'orbstack' ? 'docker' : engine;
       result.container.reason = '未发现容器引擎';
       if (command) {
-        const info = run(command, ['info'], 5000, process.env, os.tmpdir());
+        const info = run(command, ['info'], 5000, isolatedEnv, os.tmpdir());
         result.container.reason = '容器服务不可用';
         if (info.status === 0) {
           const images = opts.mode === 'nuclear' ? ['node:22-slim', 'node:22-alpine'] : ['node:22-slim'];

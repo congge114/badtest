@@ -18,7 +18,7 @@ import { buildReportData, computeVerdict, deduplicateFindings, generateCiMatrixY
 import { scanOsRules } from '../skills/badtest/scripts/lib/rules-os.mjs';
 import { scanReleaseRules } from '../skills/badtest/scripts/lib/rules-release.mjs';
 import { runSandbox } from '../skills/badtest/scripts/lib/sandbox.mjs';
-import { commandExists, detectPlatformGuard, maskSecret, parseInlineIgnores, readJsonSafe } from '../skills/badtest/scripts/lib/utils.mjs';
+import { buildIsolatedEnv, commandExists, detectPlatformGuard, maskSecret, parseInlineIgnores, readJsonSafe } from '../skills/badtest/scripts/lib/utils.mjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const cli = path.join(repo, 'skills', 'badtest', 'scripts', 'badtest.mjs');
@@ -118,6 +118,11 @@ temporaryTest('hang forensics snapshots a live child and saves a sanitized artif
     const artifact = fs.readFileSync(capture.artifactPath, 'utf8');
     assert.ok(artifact.includes('timeout') && artifact.includes(maskSecret(token)));
     assert.ok(!artifact.includes(token));
+    assert.match(capture.probes.processTree.command, /^(?:ps|tasklist) /);
+    assert.match(capture.probes.stack.command, /^sample /);
+    assert.equal(capture.probes.stack.exitCode, null);
+    assert.match(capture.probes.stack.reason, /captureSample 未启用|当前平台不支持/);
+    assert.ok(artifact.includes(JSON.stringify(capture.probes, null, 2)));
   } finally {
     const closed = once(child, 'close');
     child.kill('SIGKILL');
@@ -177,7 +182,10 @@ temporaryTest('config torture detects corrupt saves and lost writes and accepts 
   ].join('\n'));
   const corrupted = await tortureConfig(process.execPath, [corrupt]);
   assert.equal(finding(corrupted.findings, 'FOOL_CONFIG_CORRUPTED_ON_SAVE').severity, 'P0-Blocker');
-  assert.deepEqual(corrupted.configIntegrity, [{ file: 'config.json', exists: true, validJson: false, modified: true, size: 1 }]);
+  assert.deepEqual(corrupted.configIntegrity, [{
+    file: 'config.json', exists: true, validJson: false, modified: true, size: 1,
+    verificationLevel: 'integrity-only', missingInstances: [],
+  }]);
   const lostUpdate = await tortureConfig(process.execPath, [lost]);
   assert.equal(finding(lostUpdate.findings, 'FOOL_CONFIG_LOST_UPDATE').severity, 'P1-Critical');
   const unchanged = await tortureConfig(process.execPath, ['-e', ''], { expectWrite: true });
@@ -261,11 +269,11 @@ temporaryTest('dynamic checks report unexpected signals and publish their source
   }
 }, { skip: isWindows });
 
-temporaryTest('timed-out cases kill descendants in their process group', async root => {
+temporaryTest('timed-out cases kill descendants on Windows and POSIX', async root => {
   const descendant = write(root, 'descendant.cjs', [
     'const fs = require("node:fs");',
     'fs.writeFileSync("started", "");',
-    'setTimeout(() => fs.writeFileSync("survived", ""), 1500);',
+    'setTimeout(() => fs.writeFileSync("survived", ""), 3500);',
   ].join('\n'));
   const parent = write(root, 'parent.cjs', [
     'const { spawn } = require("node:child_process");',
@@ -273,13 +281,13 @@ temporaryTest('timed-out cases kill descendants in their process group', async r
     'setInterval(() => {}, 100);',
   ].join('\n'));
   const outcome = await runCase(process.execPath, [parent, descendant], {
-    cwd: root, timeoutMs: 1000, captureSample: false,
+    cwd: root, timeoutMs: 2000, captureSample: false,
   });
   assert.equal(outcome.timedOut, true);
   assert.equal(fs.existsSync(path.join(root, 'started')), true);
-  await new Promise(resolve => setTimeout(resolve, 1600));
+  await new Promise(resolve => setTimeout(resolve, 3700));
   assert.equal(fs.existsSync(path.join(root, 'survived')), false);
-}, { skip: isWindows });
+});
 
 temporaryTest('CLI validates repeat bounds and runs config torture through both entrypoints', root => {
   for (const repeat of ['0', '51', '2.5']) {
@@ -900,7 +908,12 @@ test('report excludes zero-case runs and assigns behavioral evidence per platfor
   const report = buildReportData(opts);
   assert.deepEqual(report.coverage.executedEntrypoints, ['node --check bin.mjs', 'lifecycle:app']);
   assert.equal(report.coverage.level, 'PARTIAL');
-  assert.equal(report.osMatrix.macos.testedLocally, true);
+  assert.equal(report.osMatrix.macos.testedLocally, false);
+  assert.equal(report.osMatrix.macos.syntaxCheckedLocally, true);
+  assert.deepEqual(report.coverage.nativeTestedOs, ['windows']);
+  assert.deepEqual(report.coverage.syntaxOnlyOs, ['linux', 'macos']);
+  assert.deepEqual(report.coverage.staticOrSimulatedOs, []);
+  assert.match(renderMarkdownReport(report), /仅语法检查平台 · linux、macos/);
   assert.equal(report.osMatrix.macos.status, 'UNVERIFIED_NEEDS_OS');
   assert.equal(report.osMatrix.windows.testedLocally, true);
   assert.equal(report.osMatrix.windows.status, 'VERIFIED_FAIL');
@@ -914,6 +927,7 @@ test('report excludes zero-case runs and assigns behavioral evidence per platfor
   assert.equal(covered.osMatrix.macos.status, 'VERIFIED_PASS');
   assert.equal(covered.osMatrix.linux.testedInContainer, true);
   assert.equal(covered.osMatrix.linux.status, 'VERIFIED_PASS');
+  assert.deepEqual(covered.coverage.syntaxOnlyOs, []);
   assert.equal(covered.coverage.level, 'FULL');
 });
 
@@ -1014,6 +1028,22 @@ temporaryTest('all skips host fuzzing with --no-exec or --container', root => {
   const marker = path.join(root, 'host-executed');
   write(root, 'package.json', { name: 'host-fuzz-fixture', version: '1.0.0', private: true, bin: './bin.mjs' });
   write(root, 'bin.mjs', 'import fs from "node:fs";\nfs.writeFileSync(' + JSON.stringify(marker) + ', "executed");\n');
+  write(root, '.badtest.json', {
+    configFiles: ['config.json'], lifecycleCmd: [process.execPath, 'bin.mjs'],
+  });
+  for (const command of ['fuzz', 'config-torture', 'lifecycle']) {
+    const skipped = cliJson(0, command, root, '--cmd', process.execPath, '--args', 'bin.mjs', '--no-exec');
+    assert.deepEqual([skipped.casesRun, skipped.passed, skipped.skipped, skipped.reason, skipped.findings],
+      [0, 0, true, '已指定 --no-exec', []]);
+    const discovered = cliJson(0, command, root, '--no-exec');
+    assert.equal(discovered.skipped, true);
+  }
+  const skipped = cliJson(0, 'all', root, '--format', 'json', '--no-exec');
+  assert.deepEqual([skipped.fuzz, skipped.configTorture, skipped.lifecycle], [[], [], []]);
+  assert.deepEqual(skipped.coverage.uncoveredEntrypoints.filter(({ reason }) => reason === '已指定 --no-exec')
+    .map(({ entry }) => entry), ['fuzz', 'config-torture', 'lifecycle']);
+  assert.equal(fs.existsSync(marker), false);
+  fs.unlinkSync(path.join(root, '.badtest.json'));
   for (const flags of [['--no-exec'], ['--container']]) {
     const report = cliJson(0, 'all', root, '--format', 'json', '--timeout', '3000', ...flags);
     assert.deepEqual(report.fuzz, []);
@@ -1097,11 +1127,134 @@ temporaryTest('CLI resolves project-relative files in all runner arguments', roo
   }
 });
 
+temporaryTest('sandbox and explicit runners inherit only opted-in variables and isolate user directories', async root => {
+  const keys = ['BADTEST_FIXTURE_HOST', 'BADTEST_FIXTURE_CONFIG', 'BADTEST_FIXTURE_FLAG'];
+  const previous = keys.map(key => process.env[key]);
+  try {
+    for (const key of keys) process.env[key] = key;
+    const directories = ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA', 'LOCALAPPDATA', 'TMPDIR', 'TEMP', 'TMP'];
+    const env = buildIsolatedEnv(root, [keys[1], 'BADTEST=INVALID', 'HOME']);
+    assert.equal(env[keys[0]], undefined);
+    assert.equal(env[keys[1]], keys[1]);
+    for (const name of directories) {
+      assert.equal(path.dirname(env[name]), root);
+      assert.ok(fs.statSync(env[name]).isDirectory());
+    }
+    write(root, 'verify.mjs', [
+      'import assert from "node:assert/strict";',
+      'import fs from "node:fs";',
+      'import path from "node:path";',
+      'assert.equal(process.env.BADTEST_FIXTURE_HOST, undefined);',
+      'assert.equal(process.env.BADTEST_FIXTURE_CONFIG, "BADTEST_FIXTURE_CONFIG");',
+      'assert.equal(process.env.BADTEST_FIXTURE_FLAG, "BADTEST_FIXTURE_FLAG");',
+      'for (const name of ' + JSON.stringify(directories) + ') {',
+      '  const value = process.env[name];',
+      '  assert.ok(fs.statSync(value).isDirectory());',
+      '  assert.ok([process.cwd(), path.dirname(process.cwd())].includes(path.dirname(fs.realpathSync(value))));',
+      '}',
+    ].join('\n'));
+    write(root, '.badtest.json', {
+      allowEnv: [keys[1]], testCmd: [process.execPath, 'verify.mjs'],
+    });
+    const sandbox = cliJson(0, 'sandbox', root, '--allow-env', keys[2]);
+    assert.equal(sandbox.checks.find(check => check.name === 'verifyCmd').passed, true, JSON.stringify(sandbox.findings));
+    const life = cliJson(0, 'lifecycle', root, '--cmd', process.execPath, '--args', 'verify.mjs',
+      '--repeat', '1', '--allow-env', keys[2]);
+    assert.equal(life.passed, 1, JSON.stringify(life.findings));
+    for (const [flag, value] of [['--allow-env', 'BADTEST_VALID,'], ['--expect-write-key', 'writes.{id},writes']]) {
+      const result = run(process.execPath, [cli, 'lifecycle', root, flag, value, '--no-exec']);
+      assert.equal(result.status, 1);
+      assert.ok(result.stderr.includes(flag));
+    }
+  } finally {
+    for (const [index, key] of keys.entries()) {
+      if (previous[index] === undefined) delete process.env[key];
+      else process.env[key] = previous[index];
+    }
+  }
+});
+
+temporaryTest('empty pytest runs are capability blockers', async root => {
+  const script = write(root, 'pytest-stub.cjs', 'console.log(process.argv[3]); process.exit(Number(process.argv[2]));');
+  for (const [code, message] of [['5', ''], ['1', 'collected 0 items']]) {
+    const sandbox = await runSandbox(root, {
+      entrypoints: { pythonTests: ['pytest.ini'] },
+      tooling: { pytestCmd: [process.execPath, script, code, message] },
+    });
+    const check = sandbox.checks.find(item => item.name === 'pytest');
+    assert.deepEqual([check.passed, check.blocker, check.empty, check.exitCode, check.collected],
+      [false, true, true, Number(code), 0]);
+    assert.equal(sandbox.executedEntrypoints.includes('pytest'), false);
+    const empty = finding(sandbox.findings, 'TEST_SUITE_EMPTY');
+    assert.deepEqual([empty.severity, empty.category, empty.status], ['P2-Major', 'FOOLPROOF', 'CAPABILITY_BLOCKER']);
+    assert.equal(sandbox.findings.some(item => item.ruleId === 'TEST_SUITE_FAILED'), false);
+    assert.ok(sandbox.skippedEntrypoints.some(({ entry }) => entry === 'pytest'));
+    const report = buildReportData({ recon: {}, sandbox, targetOs: [sandbox.hostOs] });
+    assert.deepEqual(report.coverage.nativeTestedOs, []);
+    assert.equal(report.osMatrix[sandbox.hostOs].status, 'CAPABILITY_BLOCKER');
+  }
+});
+
+temporaryTest('unavailable dynamic commands are blockers without behavioral failures', async root => {
+  const missing = path.join(root, 'missing');
+  const options = { mode: 'quick', repeat: 2 };
+  const results = await Promise.all([
+    fuzzCli(missing, [], options), tortureConfig(missing, [], options), runLifecycle(missing, [], options),
+  ]);
+  const hostOs = results[0].hostOs;
+  for (const result of results) {
+    assert.equal(result.blocker, true);
+    assert.equal(result.passed, 0);
+    assert.ok(result.findings.length > 0);
+    for (const item of result.findings) {
+      assert.deepEqual([item.severity, item.category, item.status], ['P2-Major', 'FOOLPROOF', 'CAPABILITY_BLOCKER']);
+      assert.match(item.evidence, /ENOENT/);
+    }
+  }
+  assert.equal(results[2].rounds.length, 1);
+  assert.equal(results[2].spawnErrors, 1);
+  const [fuzz, configTorture, lifecycle] = results.map(result => [result]);
+  const report = buildReportData({ recon: {}, targetOs: [hostOs], fuzz, configTorture, lifecycle });
+  assert.deepEqual(report.coverage.nativeTestedOs, []);
+  assert.equal(report.osMatrix[hostOs].testedLocally, false);
+  assert.equal(report.osMatrix[hostOs].syntaxCheckedLocally, false);
+  assert.equal(report.osMatrix[hostOs].status, 'CAPABILITY_BLOCKER');
+});
+
+temporaryTest('config write templates identify missing instances and modified-only coverage', root => {
+  write(root, 'write-config.mjs', [
+    'import fs from "node:fs";',
+    'const { BADTEST_CONFIG_FILE: file, BADTEST_INSTANCE_ID: id } = process.env;',
+    'if (id === "1") fs.writeFileSync(file, JSON.stringify({',
+    '  custom: { 1: true, 2: true, 3: true },',
+    '  runs: { 1: { ids: [{ id }] }, 2: { ids: ["1"] } },',
+    '}));',
+  ].join('\n'));
+  write(root, '.badtest.json', {
+    startCmd: [process.execPath, 'write-config.mjs'], configFiles: ['config.json'], expectWriteKeys: 'custom.{id}',
+  });
+  for (const command of ['config-torture', 'all']) {
+    const data = cliJson(0, command, root, '--format', 'json', '--expect-write-key', 'runs.{id}.ids[]');
+    const result = command === 'all' ? data.configTorture[0] : data;
+    assert.deepEqual(result.configIntegrity[0].missingInstances, ['2', '3']);
+    assert.equal(result.configIntegrity[0].verificationLevel, 'per-instance');
+    assert.match(finding(result.findings, 'FOOL_CONFIG_LOST_UPDATE').evidence, /缺少实例 2, 3$/);
+  }
+  write(root, '.badtest.json', {
+    startCmd: [process.execPath, 'write-config.mjs'], configFiles: ['config.json'], expectWrite: true,
+  });
+  const report = cliJson(0, 'all', root, '--format', 'json');
+  assert.equal(report.configTorture[0].configIntegrity[0].verificationLevel, 'modified-only');
+  assert.ok(report.coverage.uncoveredEntrypoints.some(({ entry }) => entry === 'config-torture:config.json:per-instance-write'));
+  assert.match(renderMarkdownReport(report), /config\.json · 仅文件变化/);
+});
+
 temporaryTest('project config reports schema errors for every invalid declared field', root => {
   const fields = {
     testCmd: ' ', buildCmd: [], startCmd: ['node', 1], lifecycleCmd: ['node', ' '],
     configFiles: ['ok.json', null, 1, '/absolute.json', 'C:\\absolute.json', 'config/../settings.json'],
     timeoutMs: 2147483648, expectWrite: 'true', allowGracefulReject: 1,
+    allowEnv: ['WITH-HYPHEN'], expectWriteKeys: ['writes.{id}', 'writes'],
   };
   write(root, '.badtest.json', fields);
   const recon = runRecon(root);

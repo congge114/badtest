@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { getEvilCorpus } from './evil-corpus.mjs';
 import { captureHangForensics, sanitizeOutput } from './forensics.mjs';
-import { makeFinding } from './utils.mjs';
+import { buildIsolatedEnv, makeFinding } from './utils.mjs';
 
 const hostOs = { darwin: 'macos', win32: 'windows', linux: 'linux' }[process.platform] || 'linux';
 export const fatalSignals = new Set(['SIGSEGV', 'SIGABRT', 'SIGBUS', 'SIGILL']);
@@ -49,6 +49,9 @@ export function runCase(cmd, args, {
     const stop = () => {
       if (detached && child.pid) {
         try { process.kill(-child.pid, 'SIGKILL'); } catch { /* The process group may have already exited. */ }
+      }
+      if (process.platform === 'win32' && child.pid) {
+        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 });
       }
       child.kill('SIGKILL');
       child.stdout.destroy();
@@ -103,24 +106,16 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
       title: 'Windows 批处理入口无法直接启动',
       recommendation: '通过 --cmd node 和 --args 指定 Node.js 入口文件',
     }));
-    return { target, hostOs, mode, casesRun: 0, passed: 0, findings, rounds, forensics, summary: { failed: 0 } };
+    return { target, hostOs, mode, casesRun: 0, passed: 0, blocker: true, findings, rounds, forensics, summary: { failed: 0 } };
   }
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'badtest-fuzz-'));
   let casesRun = 0;
   let passed = 0;
+  let executed = 0;
   let readOnly;
 
   try {
-    const env = {};
-    for (const name of ['PATH', 'Path', 'SystemRoot', 'PATHEXT', 'LANG', 'TERM', 'ComSpec']) {
-      if (process.env[name] !== undefined) env[name] = process.env[name];
-    }
-    for (const [name, dir] of Object.entries({
-      HOME: 'home', USERPROFILE: 'home', XDG_CONFIG_HOME: 'config', TMPDIR: 'tmp', TEMP: 'tmp', TMP: 'tmp',
-    })) {
-      env[name] = path.join(cwd, dir);
-      fs.mkdirSync(env[name], { recursive: true });
-    }
+    const env = buildIsolatedEnv(cwd, opts.allowEnv);
 
     async function test(name, args = [], settings = {}) {
       if (signal?.aborted) return;
@@ -128,20 +123,26 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
       const result = await runCase(command, [...baseArgs, ...args], {
         cwd, env, timeoutMs, signal, name, forensicsDir, ...settings,
       });
+      if (!result.spawnError) executed++;
       if (result.forensics) forensics.push(result.forensics);
       if (signal?.aborted) return;
       let failed = false;
-      const add = (ruleId, severity, category, title, evidence, recommendation) => {
+      const add = (ruleId, severity, category, title, evidence, recommendation, status = 'VERIFIED_FAIL') => {
         failed = true;
         findings.push(makeFinding({
-          ruleId, severity, category, status: 'VERIFIED_FAIL', confidence: 'HIGH',
+          ruleId, severity, category, status, confidence: 'HIGH',
           os: [hostOs], title, file: target, line: null,
           evidence: sanitizeOutput(name + ' | ' + evidence).slice(0, 200),
           repro: formatRepro(cmd, [...baseArgs, ...args]),
           rootCause: title, recommendation,
         }));
       };
-      if (result.spawnError) add('CLI_SPAWN_FAILED', 'P2-Major', 'BUG', 'CLI 进程启动失败', result.spawnError, '检查可执行文件路径、权限与运行时依赖');
+      if (result.spawnError) {
+        const unavailable = ['ENOENT', 'EACCES'].includes(result.spawnError);
+        add('CLI_SPAWN_FAILED', 'P2-Major', unavailable ? 'FOOLPROOF' : 'BUG', 'CLI 进程启动失败',
+          result.spawnError, '检查可执行文件路径、权限与运行时依赖', unavailable ? 'CAPABILITY_BLOCKER' : 'VERIFIED_FAIL');
+        return { result, failed };
+      }
       if (result.timedOut) {
         const { artifactPath, pid, processTree } = result.forensics;
         const detail = artifactPath ?? ('PID ' + pid + '，进程快照 ' + (processTree ? '已采集' : '为空'));
@@ -190,18 +191,20 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
       for (let round = 1; round <= repeat; round++) {
         const check = await test(caseName, args);
         if (!check) break;
-        const { code, signal, timedOut, durationMs } = check.result;
-        rounds.push({ round, caseName, code, signal, timedOut, durationMs });
-        if (check.failed) failures.push('#' + round + ' code=' + code + ' signal=' + signal + ' timeout=' + timedOut);
+        const { code, signal, timedOut, durationMs, spawnError } = check.result;
+        rounds.push({ round, caseName, code, signal, timedOut, durationMs, spawnError });
+        if (check.failed) failures.push({ spawnError,
+          detail: '#' + round + ' code=' + code + ' signal=' + signal + ' timeout=' + timedOut });
       }
-      if (rounds.length === repeat && failures.length > 0) {
+      if (rounds.length === repeat && failures.some(failure => !failure.spawnError)) {
         const allFailed = failures.length === repeat;
         findings.push(makeFinding({
           ruleId: allFailed ? 'CLI_REPEAT_FAILED' : 'CLI_FLAKY_FAILURE',
           severity: 'P1-Critical', category: 'BUG', status: 'VERIFIED_FAIL',
           confidence: 'HIGH', os: [hostOs], file: target,
           title: allFailed ? 'CLI 启动检查全部失败' : 'CLI 启动检查间歇性失败',
-          evidence: allFailed ? `0/${repeat} 轮通过` : (repeat - failures.length) + '/' + repeat + ' 轮通过 · ' + failures.join(' · '),
+          evidence: allFailed ? `0/${repeat} 轮通过` : (repeat - failures.length) + '/' + repeat + ' 轮通过 · ' +
+            failures.map(failure => failure.detail).join(' · '),
           repro: formatRepro(cmd, [...baseArgs, ...args]),
           recommendation: '检查启动依赖、共享状态与资源清理',
         }));
@@ -217,7 +220,7 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
       for (const { name, data } of corpus.stdin) await test('stdin-' + name, [], { input: data });
     }
     if (mode === 'nuclear') {
-      const { HOME: isolatedHome, ...strippedEnv } = env;
+      const strippedEnv = buildIsolatedEnv(cwd);
       await test('stripped-env', ['--help'], { env: strippedEnv });
       const wideCwd = path.join(cwd, 'badtest 空格 测试');
       fs.mkdirSync(wideCwd);
@@ -235,5 +238,7 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
     if (process.platform !== 'win32' && readOnly) fs.chmodSync(readOnly, 0o755);
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
-  return { target, hostOs, mode, casesRun, passed, findings, rounds, forensics, summary: { failed: casesRun - passed } };
+  const blocker = executed === 0 && findings.some(finding => finding.status === 'CAPABILITY_BLOCKER') &&
+    findings.every(finding => finding.status === 'CAPABILITY_BLOCKER');
+  return { target, hostOs, mode, casesRun, passed, blocker, findings, rounds, forensics, summary: { failed: casesRun - passed } };
 }

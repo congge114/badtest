@@ -126,6 +126,8 @@ node ./scripts/badtest.mjs all . --mode standard --format summary
 - 用 `--config-file <a,b>` 指定沙箱内的相对配置路径，或在 `.badtest.json` 中设置启动入口和配置文件。[badtest.json.example](./resources/badtest.json.example)
 - 用 `--allow-graceful-reject` 允许配置恢复场景在 stderr 输出提示且无原始异常堆栈时以非零码退出。
 - 用 `--expect-write` 要求并发保存实际更新 JSON 配置。
+- `--expect-write-key <模板,...>`（配置项 `expectWriteKeys`）逐实例核对并发写入。模板必须包含 `{id}`，例如 `writes.{id}` 或 `runs.{id}.ids[]`。
+- `--allow-env <变量,...>`（配置项 `allowEnv`）允许额外的环境变量传入子进程。用户目录和临时目录仍位于沙箱内。
 - 用 `--forensics-dir <dir>` 保存超时诊断，默认使用已指定的 `--out`。
 - 隔离运行用 `--container`、`--keep-sandbox`、`--timeout <ms>`。
 - 门禁用 `--fail-on p0|p1|none`。

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { walkRepo } from './fs-walk.mjs';
-import { commandExists, readJsonSafe, runCmdSync, safeReadText, toPosix } from './utils.mjs';
+import { commandExists, envNamePattern, readJsonSafe, runCmdSync, safeReadText, toPosix } from './utils.mjs';
 
 const manifestNames = new Set(['package.json', 'plugin.json', 'pyproject.toml', 'Cargo.toml',
   'go.mod', 'requirements.txt', 'setup.py', 'setup.cfg', 'Gemfile', 'pom.xml', 'build.gradle',
@@ -32,7 +32,7 @@ function isCaseSensitiveFs() {
   }
 }
 
-function readProjectConfig(rootDir) {
+export function readProjectConfig(rootDir) {
   const file = path.join(rootDir, '.badtest.json');
   const exists = Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
   const validationErrors = [];
@@ -49,11 +49,15 @@ function readProjectConfig(rootDir) {
         const components = value.split(/[\\/]/);
         return !components.includes('..') && components.some(part => part && part !== '.');
       };
+      const writeTemplate = value => nonEmptyString(value) && value.includes('{id}');
       const validators = {
         configFiles: value => Array.isArray(value) && value.every(relativeFile),
         entrypoints: value => Array.isArray(value) && value.every(nonEmptyString),
         timeoutMs: value => Number.isInteger(value) && value >= 1 && value <= 2147483647,
         expectWrite: value => typeof value === 'boolean',
+        allowEnv: value => Array.isArray(value) && value.every(name => typeof name === 'string' && envNamePattern.test(name)),
+        expectWriteKeys: value => writeTemplate(value) ||
+          (Array.isArray(value) && value.length > 0 && value.every(writeTemplate)),
         allowGracefulReject: value => typeof value === 'boolean',
       };
       const command = value => nonEmptyString(value) ||
