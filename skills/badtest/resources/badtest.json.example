@@ -1,0 +1,6 @@
+{
+  "testCmd": ["npm", "test"],
+  "startCmd": ["node", "bin/app.mjs"],
+  "configFiles": ["config.json", "config/settings.json"],
+  "timeoutMs": 4000
+}

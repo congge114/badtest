@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { makeFinding, readJsonSafe, toPosix } from './utils.mjs';
+import { isRelativeCommand, parseVerifyCommand } from './preflight.mjs';
+import { makeFinding, readJsonSafe, safeReadText, toPosix } from './utils.mjs';
 
 const hostOs = { darwin: 'macos', win32: 'windows', linux: 'linux' }[process.platform] || 'linux';
-const excluded = new Set(['.git', 'node_modules', '.badtest-out', 'dist', 'build', 'coverage', '.venv', 'target']);
+const excluded = new Set(['.git', 'node_modules', '.badtest-out', 'dist', 'build', 'coverage', '.venv', 'venv', 'target']);
 
 function copiedPath(root, relative) {
   if (typeof relative !== 'string' || !relative || path.isAbsolute(relative)) return null;
@@ -27,16 +28,43 @@ function isFile(file) {
   return file !== null && fs.statSync(file, { throwIfNoEntry: false })?.isFile();
 }
 
+function processTail(runResult) {
+  return [runResult.stdout, runResult.stderr].filter(Boolean).join('\n').trim().slice(-600) ||
+    runResult.error?.code || '退出码 ' + runResult.status;
+}
+
+function specReferences(source) {
+  const literal = String.raw`(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`;
+  const text = source.replace(new RegExp(`${literal}|#[^\\r\\n]*`, 'g'), match => match.startsWith('#') ? '' : match);
+  const list = `((?:${literal}|[^\\]"'])*)`;
+  const scripts = new RegExp(`\\bAnalysis\\s*\\(\\s*\\[${list}\\]`, 'g');
+  const dataLists = new RegExp(`\\bdatas\\s*=\\s*\\[${list}\\]`, 'g');
+  const sources = new RegExp(`\\(\\s*r?(${literal})\\s*,`, 'g');
+  const refs = [];
+  for (const [, entries] of text.matchAll(scripts)) {
+    refs.push(...Array.from(entries.matchAll(new RegExp(literal, 'g')), ([ref]) => ref));
+  }
+  for (const [, entries] of text.matchAll(dataLists)) {
+    refs.push(...Array.from(entries.matchAll(sources), ([, ref]) => ref));
+  }
+  return new Set(refs.map(ref => ref.slice(1, -1).replace(/\\([\\'"])/g, '$1')));
+}
+
 export async function runSandbox(rootDir, recon, opts = {}) {
   rootDir = path.resolve(rootDir);
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'badtest-sandbox-'));
   const copy = path.join(tempDir, opts.mode === 'nuclear' ? 'badtest 空格' : 'repo');
   const result = {
     hostOs, tempDir, tempDirCleaned: false, checks: [], findings: [],
+    executedEntrypoints: [], skippedEntrypoints: [],
     container: { available: false, executed: false, reason: '未请求容器检查' },
   };
-  const timeout = opts.timeoutMs ?? 30000;
+  const { testCmd, timeoutMs } = recon.projectConfig?.data ?? {};
+  const configTimeout = Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647 ? timeoutMs : undefined;
+  const timeout = opts.timeoutMs ?? configTimeout ?? 30000;
   const binTargets = recon.entrypoints?.bins ?? [];
+  const execute = entry => result.executedEntrypoints.push(entry);
+  const skip = (entry, reason) => result.skippedEntrypoints.push({ entry, reason });
   const add = (ruleId, severity, category, title, file, evidence, repro, recommendation, status = 'VERIFIED_FAIL') => {
     result.findings.push(makeFinding({
       ruleId, severity, category, status, confidence: 'HIGH',
@@ -75,6 +103,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
       }
       const repro = 'npm pack --dry-run --json --ignore-scripts';
       const check = { name: 'npm pack', passed: false };
+      execute('npm pack');
       result.checks.push(check);
       if (packed.status === 0 && !packed.error) {
         try {
@@ -122,6 +151,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
       .filter((file) => typeof file === 'string' && /\.[cm]?js$/i.test(file) && copiedPath(copy, file))
       .map((file) => toPosix(path.relative(copy, copiedPath(copy, file)))))];
     for (const file of jsBins) {
+      execute('node --check ' + file);
       const checked = run(process.execPath, ['--check', copiedPath(copy, file)]);
       result.checks.push({ name: 'node --check', file, passed: checked.status === 0 });
       if (checked.status !== 0) {
@@ -141,6 +171,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
       const hasLogo = logo == null || (typeof logo === 'string' && isFile(copiedPath(copy, logo)));
       const hasSkill = files.some((entry) => path.basename(entry) === 'SKILL.md');
       const passed = Boolean(validJson && hasLogo && hasSkill);
+      execute('plugin bundle ' + relative);
       result.checks.push({ name: 'plugin bundle', file: relative, passed });
       if (!passed) add('PLUGIN_SANDBOX_BROKEN', 'P0-Blocker', 'PACKAGING', '洁净室插件包结构不完整', relative,
         `validJson=${validJson} hasLogo=${hasLogo} hasSkill=${hasSkill}`, 'badtest sandbox .',
@@ -162,6 +193,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
           : /^#!\s*(?:\/bin\/sh|\/usr\/bin\/env\s+sh)(?:\s|$)/.test(shebang) ? 'sh' : null;
         if (!shell) continue;
         const relative = toPosix(path.relative(copy, file));
+        execute(shell + ' -n ' + relative);
         const checked = run(shell, ['-n', file]);
         result.checks.push({ name: shell + ' -n', file: relative, passed: checked.status === 0 });
         if (checked.status !== 0) {
@@ -170,6 +202,123 @@ export async function runSandbox(rootDir, recon, opts = {}) {
             shell + ' -n ' + JSON.stringify(relative), '修复 Shell 语法错误并确保与声明的解释器兼容');
         }
       }
+    }
+
+    const { pythonMains = [], pythonTests = [], pyinstallerSpecs = [], testCommands = [] } = recon.entrypoints ?? {};
+    const { pythonBin, hasPytest, pytestCmd } = recon.tooling ?? {};
+    const [pytestBin, ...pytestArgs] = Array.isArray(pytestCmd) ? pytestCmd :
+      hasPytest && pythonBin ? [pythonBin, '-m', 'pytest'] : [];
+    const home = path.join(tempDir, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const isolatedEnv = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home };
+    const skipExecution = opts.noExec ? '已指定 --no-exec' : opts.mode === 'quick' ? 'quick 模式跳过动态测试' : null;
+    if (recon.languages?.includes('Python') || pythonMains.length || pythonTests.length) {
+      const pyFiles = files.filter(file => file.endsWith('.py')).slice(0, 40).map(file => path.relative(copy, file));
+      if (!pythonBin && pyFiles.length) skip('py_compile', '未找到 Python 解释器');
+      if (pythonBin && pyFiles.length) {
+        const compiled = run(pythonBin, ['-m', 'py_compile', '--', ...pyFiles], timeout, isolatedEnv);
+        const reason = compiled.status === 0 ? null : processTail(compiled);
+        const check = { name: 'py_compile', passed: compiled.status === 0 };
+        if (reason) check.reason = reason;
+        if (compiled.error || compiled.signal) check.blocker = true;
+        result.checks.push(check);
+        if (check.blocker) {
+          skip('py_compile', reason);
+          add('PREFLIGHT_MISSING_RUNTIME', 'P2-Major', 'FOOLPROOF', 'Python 编译检查无法运行', null,
+            reason, 'python -m py_compile <文件>', '检查 Python 环境与执行超时设置', 'CAPABILITY_BLOCKER');
+        } else {
+          execute('py_compile');
+          if (!check.passed) {
+            const file = /\bFile "([^"]+)"/.exec(compiled.stderr ?? '')?.[1];
+            add('BUG_PYTHON_SYNTAX', 'P0-Blocker', 'BUG', 'Python 文件语法错误', file ? toPosix(file) : null,
+              reason, 'python -m py_compile <文件>', '修复语法错误后重新检查');
+          }
+        }
+      }
+
+      if (pythonTests.length) {
+        if (skipExecution || !pytestBin) {
+          skip('pytest', skipExecution ?? '未检测到 pytest 运行环境');
+        } else {
+          const pytestTimeout = opts.timeoutMs ?? Math.max(timeout, 120000);
+          const tested = run(pytestBin, [...pytestArgs, '-q', '--basetemp', path.join(tempDir, 'pytest-tmp')],
+            pytestTimeout, isolatedEnv);
+          execute('pytest');
+          const check = { name: 'pytest', passed: tested.status === 0 };
+          result.checks.push(check);
+          if (!check.passed) {
+            check.reason = processTail(tested);
+            const output = [tested.stdout, tested.stderr].join('\n');
+            if (tested.error?.code === 'ETIMEDOUT') {
+              check.blocker = true;
+              add('TEST_SUITE_TIMEOUT', 'P1-Critical', 'FOOLPROOF', 'pytest 执行超时', pythonTests[0],
+                `超过 ${pytestTimeout}ms 未完成`, 'badtest all . --timeout 180000',
+                '通过 --timeout 增大测试超时或拆分耗时用例', 'CAPABILITY_BLOCKER');
+            } else if (/ModuleNotFoundError:|ImportError:/.test(output)) {
+              check.blocker = true;
+              add('PREFLIGHT_MISSING_PY_DEP', 'P2-Major', 'FOOLPROOF', 'pytest 导入依赖失败', pythonTests[0],
+                check.reason, 'python -m pytest -q', '安装缺少的 Python 依赖或启用项目虚拟环境', 'CAPABILITY_BLOCKER');
+            } else {
+              add('TEST_SUITE_FAILED', 'P0-Blocker', 'BUG', 'pytest 测试失败', pythonTests[0],
+                check.reason, 'python -m pytest -q', '修复失败测试后重新运行');
+            }
+          }
+        }
+      }
+    }
+
+    for (const file of pyinstallerSpecs) {
+      const spec = copiedPath(copy, file);
+      if (isFile(spec)) {
+        const check = { name: 'PyInstaller .spec', file, passed: true };
+        result.checks.push(check);
+        for (const ref of specReferences(safeReadText(spec).text)) {
+          if (!ref || path.isAbsolute(ref) || path.win32.isAbsolute(ref) || fs.existsSync(path.resolve(rootDir, ref))) continue;
+          check.passed = false;
+          add('PKG_SPEC_MISSING_REF', 'P0-Blocker', 'PACKAGING', 'PyInstaller .spec 引用路径不存在', file,
+            ref, 'badtest sandbox .', '修复 .spec 中的路径或补齐引用文件');
+        }
+      }
+      skip(file, '未运行 PyInstaller 原生构建');
+    }
+
+    const verifyCmd = opts.verifyCmd ?? testCmd;
+    const [binary, ...args] = parseVerifyCommand(verifyCmd);
+    if (verifyCmd != null) {
+      const preflightBlocked = opts.preflight?.checks?.some(check => check.name === 'verify command' && !check.passed);
+      if (skipExecution || preflightBlocked) {
+        skip('verifyCmd', skipExecution ?? '预检未找到验证命令');
+      } else {
+        const command = binary && isRelativeCommand(binary) ? copiedPath(copy, binary) : binary;
+        const verified = command ? run(command, args, timeout, isolatedEnv) : { error: { code: 'ENOENT' } };
+        const check = { name: 'verifyCmd', passed: verified.status === 0 };
+        result.checks.push(check);
+        if (verified.error?.code === 'ENOENT') {
+          check.blocker = true;
+          check.reason = '未找到验证命令';
+          skip('verifyCmd', check.reason);
+          add('PREFLIGHT_MISSING_TOOL', 'P2-Major', 'FOOLPROOF', '验证命令不可用', null,
+            binary || check.reason, 'badtest sandbox . --verify-cmd <命令>', '安装工具或修正相对命令路径', 'CAPABILITY_BLOCKER');
+        } else {
+          execute('verifyCmd');
+          if (!check.passed) {
+            check.reason = processTail(verified);
+            add('VERIFY_CMD_FAILED', 'P0-Blocker', 'BUG', '验证命令执行失败', null,
+              check.reason, 'badtest sandbox . --verify-cmd <命令>', '检查命令输出并修复失败原因');
+          }
+        }
+      }
+    }
+    const configuredEntrypoints = recon.projectConfig?.data?.entrypoints;
+    const appEntrypoints = Array.isArray(configuredEntrypoints) ? configuredEntrypoints.filter(entry => typeof entry === 'string') : [];
+    for (const file of new Set([...pythonMains, ...appEntrypoints])) {
+      if (!result.skippedEntrypoints.some(({ entry }) => entry === file)) skip(file, '未直接启动应用入口');
+    }
+    for (const { id, label, cmd, args: inferredArgs } of testCommands) {
+      if (id === 'config' || id === 'pytest') continue;
+      if (result.executedEntrypoints.includes('verifyCmd') && binary === cmd &&
+        JSON.stringify(args) === JSON.stringify(inferredArgs)) continue;
+      skip(label, '未运行推断的测试命令');
     }
 
     if (opts.useContainer || opts.mode === 'nuclear') {

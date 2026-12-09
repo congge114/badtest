@@ -46,9 +46,11 @@ node skills/badtest/scripts/badtest.mjs all . --mode standard --format summary
 | 命令 | 用途 |
 | --- | --- |
 | `recon` | 识别工程类型和入口 |
+| `preflight` | 预检配置与运行环境 |
 | `claims` | 核查文档声明与引用 |
 | `scan` | 发现静态缺陷 |
 | `fuzz` | 验证有界输入与错误路径 |
+| `config-torture` | 验证损坏配置恢复、只读配置与并发保存 |
 | `sandbox` | 在隔离环境运行入口 |
 | `report` | 汇总发现与发布判定 |
 | `all` | 运行组合流程 |
@@ -56,7 +58,9 @@ node skills/badtest/scripts/badtest.mjs all . --mode standard --format summary
 - 模式通过 `--mode quick|standard|nuclear` 选择。quick 用于快速检查，standard 覆盖常规发布，nuclear 扩展平台与恢复验证。
 - `--os macos,windows,linux` 设置平台范围，`--out <dir>` 与 `--format json|md|both|summary` 控制报告输出。
 - `--cmd <cmd>`、`--args <a,b>`、`--input <json>` 提供受控运行输入。
-- `--container`（启用时默认禁止回退到宿主机 `fuzz`，需宿主机执行可显式加 `--allow-host-fuzz`）、`--no-exec`（跳过动态执行目标 bin）、`--keep-sandbox`、`--timeout <ms>` 控制隔离运行。
+- `--verify-cmd <cmd>` 指定沙箱验证命令，`--repeat <1..50>` 重复运行 CLI 启动帮助检查。
+- `--config-file <a,b>` 指定沙箱内的相对配置路径，`--forensics-dir <dir>` 保存超时诊断。未指定诊断目录时使用 `--out`。
+- `--container`（本机 CLI 模糊测试需要 `--allow-host-fuzz`）、`--no-exec`（跳过本机模糊测试、配置测试、pytest 与验证命令）、`--keep-sandbox`、`--timeout <ms>` 控制隔离运行。
 - `--extra <json>` 合并语义发现，`--fail-on p0|p1|none` 设置退出门槛。
 - `--help` / `-h` 查看帮助，`--version` / `-v` 查看版本。
 
@@ -65,6 +69,8 @@ node skills/badtest/scripts/badtest.mjs all . --mode standard --format summary
 [SKILL.md](./skills/badtest/SKILL.md) 将项目盘点、声明核查、静态扫描、边界验证、隔离运行和报告编排为七个阶段。它按目标加载对应手册，并在可用时调度浏览器验证和只读语义复核。
 
 用 [badtestignore.example](./skills/badtest/resources/badtestignore.example) 创建 `.badtestignore`。对确认为误报的单项，在源文件用 `badtest-ignore: RULE_ID (原因)` 记录抑制。
+
+需要在 `all --mode standard` 中自动运行配置测试时，配置 `configFiles`，并提供 `startCmd` 或保留可检测的 JavaScript bin 入口。[badtest.json.example](./skills/badtest/resources/badtest.json.example)
 
 发布判决分为四档：**`NO-GO (BLOCKED)`**（存在高置信度/实测 `P0`）、**`CONDITIONAL GO (RISKY)`**（存在 `P1`）、**`GO (WITH WARNINGS)`**（存在 `P2`/`P3` 或未实测目标 OS）、**`GO (CLEAN)`**（零缺陷且三端均已验证/CI 覆盖）。详见[报告模板](./skills/badtest/references/report-template.md)。
 

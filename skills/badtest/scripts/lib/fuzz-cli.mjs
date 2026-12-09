@@ -3,14 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { getEvilCorpus } from './evil-corpus.mjs';
-import { makeFinding, maskSecret } from './utils.mjs';
+import { captureHangForensics, sanitizeOutput } from './forensics.mjs';
+import { makeFinding } from './utils.mjs';
 
 const hostOs = { darwin: 'macos', win32: 'windows', linux: 'linux' }[process.platform] || 'linux';
-const fatalSignals = new Set(['SIGSEGV', 'SIGABRT', 'SIGBUS', 'SIGILL']);
-const stackTrace = /^\s+at\s+(?:\S+ |\()?\S+:\d+:\d+\)?|Traceback \(most recent call last\)/m;
+export const fatalSignals = new Set(['SIGSEGV', 'SIGABRT', 'SIGBUS', 'SIGILL']);
+export const stackTrace = /^\s+at\s+(?:\S+ |\()?\S+:\d+:\d+\)?|Traceback \(most recent call last\)/m;
 const semver = /\b\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?\b/;
-const secretTokenRe = new RegExp('\\b(?:(?:AK' + 'IA|AS' + 'IA)[A-Z0-9]{16}|(?:gh' + 'p|gh' + 'o|gh' + 'u|gh' + 's|gh' + 'r)_[A-Za-z0-9]{30,}|sk' + '-(?:proj-)?[A-Za-z0-9_-]{24,}|AI' + 'za[0-9A-Za-z_-]{35}|xox' + '[abprs]-[A-Za-z0-9-]{12,})\\b', 'g');
-const sanitizeOutput = (text) => String(text ?? '').replace(secretTokenRe, (m) => maskSecret(m));
 const secretFlag = /^--?(?:token|api[-_]?key|password|passwd|pwd|secret|auth|bearer|credential|key)(?:=|$)/i;
 
 function formatRepro(cmd, args) {
@@ -31,14 +30,20 @@ function formatRepro(cmd, args) {
   return sanitizeOutput([path.basename(cmd), ...shownArgs].join(' '));
 }
 
-function runCase(cmd, args, { cwd, env, timeoutMs, input = '', interrupt = false, signal: abortSignal }) {
+export function runCase(cmd, args, {
+  cwd, env, timeoutMs, input = '', interrupt = false, signal: abortSignal, name, forensicsDir,
+}) {
   return new Promise((resolve) => {
+    const started = Date.now();
     const child = spawn(cmd, args, { cwd, env, shell: false, windowsHide: true });
     let stdout = '';
     let stderr = '';
+    let lastStdout = '';
+    let lastStderr = '';
     let timedOut = false;
     let interrupted = false;
     let spawnError;
+    let forensics;
     const stop = () => {
       child.kill('SIGKILL');
       child.stdout.destroy();
@@ -46,6 +51,11 @@ function runCase(cmd, args, { cwd, env, timeoutMs, input = '', interrupt = false
     };
     const timeout = setTimeout(() => {
       timedOut = true;
+      const actionLog = [
+        ...(interrupted ? ['已发送 SIGINT'] : []),
+        '超过 ' + timeoutMs + 'ms，采集诊断后发送 SIGKILL',
+      ];
+      forensics = captureHangForensics(child.pid, { forensicsDir, label: name, lastStdout, lastStderr, actionLog });
       stop();
     }, timeoutMs);
     abortSignal?.addEventListener('abort', stop, { once: true });
@@ -54,9 +64,11 @@ function runCase(cmd, args, { cwd, env, timeoutMs, input = '', interrupt = false
     }, Math.min(100, Math.floor(timeoutMs / 2)));
     child.stdout.setEncoding('utf8').on('data', (data) => {
       stdout += data.slice(0, Math.max(0, 65536 - stdout.length));
+      lastStdout = (lastStdout + data).slice(-4096);
     });
     child.stderr.setEncoding('utf8').on('data', (data) => {
       stderr += data.slice(0, Math.max(0, 65536 - stderr.length));
+      lastStderr = (lastStderr + data).slice(-4096);
     });
     child.on('error', (error) => { spawnError = error.code || 'SPAWN_ERROR'; });
     child.stdin.on('error', () => { /* A process can exit before reading stdin. */ });
@@ -64,17 +76,21 @@ function runCase(cmd, args, { cwd, env, timeoutMs, input = '', interrupt = false
       clearTimeout(timeout);
       if (signalTimer) clearTimeout(signalTimer);
       abortSignal?.removeEventListener('abort', stop);
-      resolve({ code, signal, timedOut, interrupted, stdout, stderr, spawnError });
+      resolve({ code, signal, timedOut, interrupted, stdout, stderr, spawnError, forensics,
+        durationMs: Date.now() - started });
     });
     child.stdin.end(input);
   });
 }
 
 export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
-  const { mode = 'standard', timeoutMs = 4000, expectedVersion = null, label = '', signal } = opts;
+  const { mode = 'standard', timeoutMs = 4000, expectedVersion = null, label = '', signal,
+    repeat = 1, forensicsDir = null } = opts;
   const command = /[/\\]/.test(cmd) ? path.resolve(cmd) : cmd;
   const target = label || path.basename(cmd);
   const findings = [];
+  const rounds = [];
+  const forensics = [];
   if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(command)) {
     findings.push(makeFinding({
       ruleId: 'CLI_WIN_BATCH_UNSUPPORTED', severity: 'P2-Major', category: 'UX_ERROR',
@@ -82,7 +98,7 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
       title: 'Windows 批处理入口无法直接启动',
       recommendation: '通过 --cmd node 和 --args 指定 Node.js 入口文件',
     }));
-    return { target, mode, casesRun: 0, passed: 0, findings, summary: { failed: 0 } };
+    return { target, mode, casesRun: 0, passed: 0, findings, rounds, forensics, summary: { failed: 0 } };
   }
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'badtest-fuzz-'));
   let casesRun = 0;
@@ -104,7 +120,10 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
     async function test(name, args = [], settings = {}) {
       if (signal?.aborted) return;
       casesRun++;
-      const result = await runCase(command, [...baseArgs, ...args], { cwd, env, timeoutMs, signal, ...settings });
+      const result = await runCase(command, [...baseArgs, ...args], {
+        cwd, env, timeoutMs, signal, name, forensicsDir, ...settings,
+      });
+      if (result.forensics) forensics.push(result.forensics);
       if (signal?.aborted) return;
       let failed = false;
       const add = (ruleId, severity, category, title, evidence, recommendation) => {
@@ -118,7 +137,12 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
         }));
       };
       if (result.spawnError) add('CLI_SPAWN_FAILED', 'P2-Major', 'BUG', 'CLI 进程启动失败', result.spawnError, '检查可执行文件路径、权限与运行时依赖');
-      if (result.timedOut) add('CLI_HANG_TIMEOUT', 'P1-Critical', 'FOOLPROOF', 'CLI 在异常输入下超时挂死', `超过 ${timeoutMs}ms 未退出`, '检查非 TTY stdin 读取或死循环，确保输入结束即退出');
+      if (result.timedOut) {
+        const { artifactPath, pid, processTree } = result.forensics;
+        const detail = artifactPath ?? ('PID ' + pid + '，进程快照 ' + (processTree ? '已采集' : '为空'));
+        add('CLI_HANG_TIMEOUT', 'P1-Critical', 'FOOLPROOF', 'CLI 在异常输入下超时挂死',
+          '超过 ' + timeoutMs + 'ms 未退出 · ' + detail, '检查非 TTY stdin 读取或死循环，确保输入结束即退出');
+      }
       if (fatalSignals.has(result.signal)) add('CLI_CRASH_SIGNAL', 'P0-Blocker', 'BUG', 'CLI 触发致命信号崩溃', result.signal, '排查原生扩展或内存/栈溢出问题');
       if (stackTrace.test(result.stderr) || stackTrace.test(result.stdout)) {
         add('CLI_RAW_STACKTRACE', 'P2-Major', 'UX_ERROR', 'CLI 向用户暴露原始异常堆栈', '检测到未捕获异常堆栈', '在顶层捕获预期错误并输出简洁可执行的中文/英文提示');
@@ -144,11 +168,32 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
         add('CLI_INTERRUPT_FAILED', 'P2-Major', 'FOOLPROOF', 'SIGINT 中断后退出状态异常', `code=${result.code} signal=${result.signal}`, '监听 SIGINT 清理资源并以 130 或默认信号退出');
       }
       if (!failed) passed++;
+      return { result, failed };
     }
 
     const corpus = getEvilCorpus(mode);
     for (const name of corpus.pathNames) fs.mkdirSync(path.join(cwd, name));
-    await test('help', ['--help']);
+    if (repeat > 1) {
+      const failures = [];
+      for (let round = 1; round <= repeat; round++) {
+        const check = await test('help', ['--help']);
+        if (!check) break;
+        const { code, signal, timedOut, durationMs } = check.result;
+        rounds.push({ round, caseName: 'help', code, signal, timedOut, durationMs });
+        if (check.failed) failures.push('#' + round + ' code=' + code + ' signal=' + signal + ' timeout=' + timedOut);
+      }
+      if (rounds.length === repeat && failures.length > 0 && failures.length < repeat) {
+        findings.push(makeFinding({
+          ruleId: 'CLI_FLAKY_FAILURE', severity: 'P1-Critical', category: 'BUG', status: 'VERIFIED_FAIL',
+          confidence: 'HIGH', os: [hostOs], file: target, title: 'CLI 启动检查间歇性失败',
+          evidence: (repeat - failures.length) + '/' + repeat + ' 轮通过 · ' + failures.join(' · '),
+          repro: formatRepro(cmd, [...baseArgs, '--help']),
+          recommendation: '检查启动依赖、共享状态与资源清理',
+        }));
+      }
+    } else {
+      await test('help', ['--help']);
+    }
     if (expectedVersion !== null) await test('version', ['--version']);
     for (const { name, value } of corpus.argv.slice(0, mode === 'quick' ? 6 : undefined)) {
       await test(name, [value]);
@@ -175,5 +220,5 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
     if (process.platform !== 'win32' && readOnly) fs.chmodSync(readOnly, 0o755);
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
-  return { target, mode, casesRun, passed, findings, summary: { failed: casesRun - passed } };
+  return { target, mode, casesRun, passed, findings, rounds, forensics, summary: { failed: casesRun - passed } };
 }

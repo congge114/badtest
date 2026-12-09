@@ -6,7 +6,8 @@ import { commandExists, readJsonSafe, runCmdSync, safeReadText, toPosix } from '
 
 const manifestNames = new Set(['package.json', 'plugin.json', 'pyproject.toml', 'Cargo.toml',
   'go.mod', 'requirements.txt', 'setup.py', 'setup.cfg', 'Gemfile', 'pom.xml', 'build.gradle',
-  'composer.json', 'deno.json', 'deno.jsonc', 'Dockerfile', 'Makefile']);
+  'composer.json', 'deno.json', 'deno.jsonc', 'Dockerfile', 'Makefile', 'pytest.ini',
+  'requirements-dev.txt', '.badtest.json']);
 const languageByExt = {
   '.js': 'JavaScript', '.mjs': 'JavaScript', '.cjs': 'JavaScript', '.jsx': 'JavaScript',
   '.ts': 'TypeScript', '.tsx': 'TypeScript', '.mts': 'TypeScript', '.cts': 'TypeScript',
@@ -31,13 +32,36 @@ function isCaseSensitiveFs() {
   }
 }
 
+function readProjectConfig(rootDir) {
+  const file = path.join(rootDir, '.badtest.json');
+  const exists = Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
+  const result = { exists, valid: false, error: null, data: null };
+  if (!exists) return result;
+  try {
+    const parsed = JSON.parse(safeReadText(file).text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('.badtest.json 必须包含一个 JSON 对象');
+    }
+    const { testCmd, buildCmd, startCmd, configFiles, entrypoints, timeoutMs } = parsed;
+    return { ...result, valid: true, data: Object.fromEntries(
+      Object.entries({ testCmd, buildCmd, startCmd, configFiles, entrypoints, timeoutMs })
+        .filter(([, value]) => value !== undefined)) };
+  } catch (error) {
+    return { ...result, error: error.message };
+  }
+}
+
 export function runRecon(rootDir, walkResult = walkRepo(rootDir)) {
   rootDir = walkResult.rootDir;
   const { files, isGitRepo, skippedCount } = walkResult;
   const manifests = files.filter(file => manifestNames.has(file.name));
   const versionsByManifest = {};
   const archetypes = new Set();
-  const entrypoints = { bins: [], exports: [], scripts: {}, skills: [], shellScripts: [] };
+  const projectConfig = readProjectConfig(rootDir);
+  const configFiles = projectConfig.data?.configFiles;
+  const entrypoints = { bins: [], exports: [], scripts: {}, skills: [], shellScripts: [],
+    pythonMains: [], pyinstallerSpecs: [], pythonTests: [], pytestConfig: [], testCommands: [],
+    configFiles: Array.isArray(configFiles) ? configFiles.filter(file => typeof file === 'string') : [] };
   const configuredOs = new Set();
   const workflows = [];
   let name;
@@ -82,9 +106,25 @@ export function runRecon(rootDir, walkResult = walkRepo(rootDir)) {
     if (['electron', '@tauri-apps/api'].some(key => key in deps)) archetypes.add('desktop-app');
     if ('@modelcontextprotocol/sdk' in deps) archetypes.add('mcp-server');
   }
+  const pythonTestFiles = [];
   for (const file of files) {
     if (file.name === 'SKILL.md') entrypoints.skills.push(file.relPosix);
     if (['.sh', '.bash', '.ps1'].includes(file.ext)) entrypoints.shellScripts.push(file.relPosix);
+    if (!file.isSymlink) {
+      if (file.name === 'pyproject.toml' || /^requirements.*\.txt$/.test(file.name)) {
+        const content = safeReadText(file.absPath).text;
+        if (/\b(?:fastapi|flask|django|starlette|uvicorn)\b/i.test(content)) archetypes.add('web-api');
+        if (/\b(?:pywebview|pyqt\w*|pyside\w*|wxpython|kivy|customtkinter)\b/i.test(content)) archetypes.add('desktop-app');
+        if (file.name === 'pyproject.toml' && /^\s*\[tool\.pytest/m.test(content)) entrypoints.pytestConfig.push(file.relPosix);
+      }
+      if (!file.dirPosix && ['main.py', 'app.py', 'cli.py', '__main__.py'].includes(file.name)) entrypoints.pythonMains.push(file.relPosix);
+      if (file.ext === '.spec') {
+        entrypoints.pyinstallerSpecs.push(file.relPosix);
+        archetypes.add('desktop-app');
+      }
+      if (file.name === 'pytest.ini') entrypoints.pytestConfig.push(file.relPosix);
+      if (/^(?:test_.*|.*_test)\.py$/.test(file.name)) pythonTestFiles.push(file.relPosix);
+    }
     if (/^\.github\/workflows\/.+\.ya?ml$/i.test(file.relPosix) && !file.isSymlink) {
       workflows.push(file.relPosix);
       let matrixIndent = Infinity;
@@ -120,6 +160,23 @@ export function runRecon(rootDir, walkResult = walkRepo(rootDir)) {
     }
     if (file.name === '.mcp.json' || /^mcp[-_]server\./i.test(file.name)) archetypes.add('mcp-server');
   }
+  entrypoints.pythonTests = [...entrypoints.pytestConfig, ...pythonTestFiles].slice(0, 20);
+  const addTestCommand = (id, label, argv, source) => {
+    const [cmd, ...args] = argv;
+    if (cmd) entrypoints.testCommands.push({ id, label, cmd, args, source });
+  };
+  const testCmd = projectConfig.data?.testCmd;
+  if (Array.isArray(testCmd) && testCmd.every(value => typeof value === 'string')) {
+    addTestCommand('config', 'testCmd', testCmd, '.badtest.json');
+  } else if (typeof testCmd === 'string') {
+    addTestCommand('config', 'testCmd', testCmd.trim().split(/\s+/), '.badtest.json');
+  }
+  if (entrypoints.pythonTests.length) addTestCommand('pytest', 'pytest', ['pytest'], entrypoints.pythonTests[0]);
+  if (Object.hasOwn(entrypoints.scripts, 'test')) addTestCommand('npm-test', 'npm test', ['npm', 'test'], 'package.json');
+  for (const file of manifests.filter(file => !file.dirPosix && !file.isSymlink)) {
+    if (file.name === 'Cargo.toml') addTestCommand('cargo-test', 'cargo test', ['cargo', 'test'], file.relPosix);
+    if (file.name === 'go.mod') addTestCommand('go-test', 'go test', ['go', 'test', './...'], file.relPosix);
+  }
   if (entrypoints.skills.length) archetypes.add('agent-plugin');
   if (entrypoints.shellScripts.length) archetypes.add('shell-script');
   if (!archetypes.size) archetypes.add('generic');
@@ -129,18 +186,31 @@ export function runRecon(rootDir, walkResult = walkRepo(rootDir)) {
   const hasDocker = commandExists('docker');
   const hasPodman = commandExists('podman');
   const hasOrbstack = process.platform === 'darwin' && (commandExists('orb') || commandExists('orbctl'));
+  const languages = [...new Set(files.map(file => languageByExt[file.ext]).filter(Boolean))];
+  const pythonPath = process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'];
+  const pythonBin = ['.venv', 'venv'].map(dir => path.join(rootDir, dir, ...pythonPath))
+    .find(file => fs.statSync(file, { throwIfNoEntry: false })?.isFile()) ??
+    (commandExists('python3') ? 'python3' : commandExists('python') ? 'python' : null);
+  const pythonModuleExists = module => Boolean(pythonBin &&
+    runCmdSync(pythonBin, ['-m', module, '--version'], { cwd: rootDir, timeout: 4000 }).ok);
+  const pytestCmd = pythonModuleExists('pytest') ? [pythonBin, '-m', 'pytest'] :
+    commandExists('pytest') && runCmdSync('pytest', ['--version'], { cwd: rootDir, timeout: 4000 }).ok ? ['pytest'] : null;
   return {
     rootDir, name: name ?? path.basename(rootDir), version: version ?? Object.values(versionsByManifest)[0] ?? null,
     host: { platform: process.platform, release: os.release(), arch: process.arch,
       nodeVersion: process.version, tmpdir: os.tmpdir(), isCaseSensitiveFs: isCaseSensitiveFs() },
     isGitRepo, gitBranch: branch?.ok ? branch.stdout.trim() || null : null,
     gitDirty: Boolean(status?.ok && status.stdout.trim()), fileCount: files.length, skippedCount,
-    archetypes: [...archetypes], languages: [...new Set(files.map(file => languageByExt[file.ext]).filter(Boolean))],
-    manifests: manifests.map(file => file.relPosix), versionsByManifest, entrypoints,
+    archetypes: [...archetypes], languages,
+    manifests: manifests.map(file => file.relPosix), versionsByManifest, entrypoints, projectConfig,
     ci: { workflows, configuredOs: [...configuredOs], testedOs: [...configuredOs], has3OsMatrix: configuredOs.size === 3 },
     tooling: { hasDocker, hasPodman, hasOrbstack,
       containerEngine: hasOrbstack ? 'orbstack' : hasDocker ? 'docker' : hasPodman ? 'podman' : null,
-      hasPython: commandExists('python3') || commandExists('python'), hasCargo: commandExists('cargo'),
+      hasPython: Boolean(pythonBin), pythonBin,
+      hasPytest: pytestCmd !== null, pytestCmd,
+      hasPyinstaller: entrypoints.pyinstallerSpecs.length > 0 &&
+        (commandExists('pyinstaller') || pythonModuleExists('PyInstaller')),
+      hasCargo: commandExists('cargo'),
       hasGo: commandExists('go'), hasNpm: commandExists('npm'), hasPnpm: commandExists('pnpm'),
       hasYarn: commandExists('yarn'), hasShellcheck: commandExists('shellcheck') },
     recommendedPlaybooks: [...new Set([...archetypes].map(type => playbooks[type]).filter(Boolean)),

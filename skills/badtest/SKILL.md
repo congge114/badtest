@@ -28,6 +28,7 @@ description: "只要用户提及「检查 bug」「找 bug」「排查 bug」「
 - 记录目标根目录、版本、审计模式、支持平台与发布入口。
 - 指定允许读取的工作区与允许运行的测试。
 - 记录 runner、shell、运行时和工具缺口。
+- 运行 `preflight` 核查项目配置、工具和验证命令。
 - 对状态变更使用可丢弃的测试资源。
 - 缺少必要能力时标注 `CAPABILITY_BLOCKER`。
 
@@ -67,6 +68,7 @@ description: "只要用户提及「检查 bug」「找 bug」「排查 bug」「
 ## Phase 5 · Sandbox 与 OS
 
 - 使用 `sandbox` 在隔离的工作副本运行已有验证入口。
+- 使用 `config-torture` 验证损坏配置恢复、只读配置和并发保存。
 - 在可用原生环境验证目标 OS。
 - 记录镜像、libc、shell、权限和文件系统条件。
 - 缺对应原生 OS 时使用 `UNVERIFIED_NEEDS_OS`。
@@ -79,6 +81,7 @@ description: "只要用户提及「检查 bug」「找 bug」「排查 bug」「
 - 保留准确的平台和状态；复测结果关联原始发现。
 - 使用 `report --extra` 合并语义发现。
 - 汇总未关闭严重项、能力阻塞和关键入口覆盖。
+- 用覆盖度横幅核对实测平台、仅静态或模拟的平台及未覆盖入口。
 - 按[报告模板](./references/report-template.md)判定 Go / No-Go。
 
 ## 按目标读取
@@ -106,9 +109,11 @@ node ./scripts/badtest.mjs all . --mode standard --format summary
 | 子命令 | 用途 |
 | --- | --- |
 | `recon` | 工程、平台和入口 |
+| `preflight` | 配置和运行环境预检 |
 | `claims` | 文档声明和引用 |
 | `scan` | 静态规则 |
 | `fuzz` | 有界入口验证 |
+| `config-torture` | 配置恢复与并发保存验证 |
 | `sandbox` | 隔离运行 |
 | `report` | 合并输出 |
 | `all` | 运行组合流程 |
@@ -116,6 +121,9 @@ node ./scripts/badtest.mjs all . --mode standard --format summary
 - 选择平台用 `--os macos,windows,linux`，选择模式用 `--mode`。
 - 输出用 `--out <dir>` 和 `--format json|md|both|summary`。
 - 受控验证用 `--cmd <cmd>`、`--args <a,b>`、`--input <json>`。
+- 用 `--verify-cmd <cmd>` 指定沙箱验证命令，用 `--repeat <1..50>` 复测 CLI 启动帮助。
+- 用 `--config-file <a,b>` 指定沙箱内的相对配置路径，或在 `.badtest.json` 中设置启动入口和配置文件。[badtest.json.example](./resources/badtest.json.example)
+- 用 `--forensics-dir <dir>` 保存超时诊断，默认使用已指定的 `--out`。
 - 隔离运行用 `--container`、`--keep-sandbox`、`--timeout <ms>`。
 - 门禁用 `--fail-on p0|p1|none`。
 - 入口帮助用 `--help` / `-h`，版本用 `--version` / `-v`。

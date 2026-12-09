@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { extractClaims } from '../skills/badtest/scripts/lib/claims.mjs';
+import { tortureConfig } from '../skills/badtest/scripts/lib/config-torture.mjs';
+import { captureHangForensics } from '../skills/badtest/scripts/lib/forensics.mjs';
 import { isRuleSuppressed, walkRepo } from '../skills/badtest/scripts/lib/fs-walk.mjs';
 import { fuzzCli } from '../skills/badtest/scripts/lib/fuzz-cli.mjs';
+import { runPreflight } from '../skills/badtest/scripts/lib/preflight.mjs';
 import { runRecon } from '../skills/badtest/scripts/lib/recon.mjs';
-import { buildReportData, computeVerdict, deduplicateFindings, generateCiMatrixYaml, writeReports } from '../skills/badtest/scripts/lib/report.mjs';
+import { buildReportData, computeVerdict, deduplicateFindings, generateCiMatrixYaml, renderMarkdownReport, writeReports } from '../skills/badtest/scripts/lib/report.mjs';
 import { scanOsRules } from '../skills/badtest/scripts/lib/rules-os.mjs';
 import { scanReleaseRules } from '../skills/badtest/scripts/lib/rules-release.mjs';
 import { runSandbox } from '../skills/badtest/scripts/lib/sandbox.mjs';
@@ -96,6 +100,78 @@ temporaryTest('utils parse JSONC, interpret ignore directives, mask strings and 
     ['source.sh', ['case "$(uname)" in', '  Darwin) work ;;', 'esac', 'work']],
     ['source.c', ['#if defined(__APPLE__)', '  work();', '#endif', 'work();']],
   ]) assert.equal(detectPlatformGuard(lines, lines.length - 1, file).guarded, false, file);
+});
+
+temporaryTest('hang forensics snapshots a live child and saves a sanitized artifact', async root => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  await once(child, 'spawn');
+  try {
+    const token = 'sk' + '-' + 'x'.repeat(30);
+    const capture = captureHangForensics(child.pid, {
+      forensicsDir: root, label: 'sleeping child', lastStderr: token, actionLog: ['timeout'],
+    });
+    assert.equal(capture.pid, child.pid);
+    assert.match(capture.processTree, new RegExp('\\b' + child.pid + '\\b'));
+    assert.match(path.basename(capture.artifactPath), /^forensics-sleeping-child-\d+\.txt$/);
+    const artifact = fs.readFileSync(capture.artifactPath, 'utf8');
+    assert.ok(artifact.includes('timeout') && artifact.includes(maskSecret(token)));
+    assert.ok(!artifact.includes(token));
+  } finally {
+    const closed = once(child, 'close');
+    child.kill('SIGKILL');
+    await closed;
+  }
+});
+
+temporaryTest('config torture detects uncaught JSON failures and accepts recovery', async root => {
+  const readConfig = 'JSON.parse(fs.readFileSync("nested/config.json", "utf8"));';
+  const script = write(root, 'read-config.mjs', 'import fs from "node:fs";\n' + readConfig);
+  const resilient = write(root, 'recover-config.mjs',
+    'import fs from "node:fs";\ntry { ' + readConfig + ' } catch { console.log("Using defaults"); }');
+  const opts = { configFiles: ['nested/config.json'] };
+  const broken = await tortureConfig(process.execPath, [script], opts);
+  assert.equal(finding(broken.findings, 'FOOL_CONFIG_CRASH').severity, 'P1-Critical');
+  assert.ok(broken.passed < broken.casesRun);
+  const recovered = await tortureConfig(process.execPath, [resilient], opts);
+  assert.equal(recovered.casesRun, isWindows ? 6 : 7);
+  assert.equal(recovered.passed, recovered.casesRun);
+  assert.deepEqual(recovered.findings, []);
+  await assert.rejects(tortureConfig(process.execPath, [resilient], { configFiles: ['../outside.json'] }), /相对文件路径/);
+});
+
+temporaryTest('CLI fuzz detects intermittent startup failures over four rounds', async root => {
+  const script = write(root, 'flaky.mjs', [
+    'import fs from "node:fs";',
+    'if (process.argv[2] === "--help") {',
+    '  if (fs.existsSync("state")) { fs.unlinkSync("state"); process.exitCode = 1; }',
+    '  else { fs.writeFileSync("state", "1"); console.log("Usage"); }',
+    '} else { console.error("Unknown option"); process.exitCode = 1; }',
+  ].join('\n'));
+  const result = await fuzzCli(process.execPath, [script], { mode: 'quick', repeat: 4 });
+  assert.match(finding(result.findings, 'CLI_FLAKY_FAILURE').evidence, /2\/4/);
+  assert.deepEqual(result.rounds.map(({ round, caseName, code }) => [round, caseName, code]),
+    [[1, 'help', 0], [2, 'help', 1], [3, 'help', 0], [4, 'help', 1]]);
+});
+
+temporaryTest('CLI validates repeat bounds and runs config torture through both entrypoints', root => {
+  for (const repeat of ['0', '51', '2.5']) {
+    const result = run(process.execPath, [cli, 'fuzz', root, '--repeat', repeat]);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--repeat.*1.*50/);
+  }
+  for (const repeat of ['1', '50']) {
+    assert.equal(run(process.execPath, [cli, 'fuzz', root, '--repeat', repeat, '--help']).status, 0);
+  }
+  write(root, 'read-config.mjs',
+    'import fs from "node:fs";\ntry { JSON.parse(fs.readFileSync("settings.json", "utf8")); } catch {}');
+  write(root, '.badtest.json', { startCmd: [process.execPath, 'read-config.mjs'], configFiles: ['settings.json'] });
+  const direct = cliJson(0, 'config-torture', root, '--mode', 'quick', '--config-file', 'settings.json');
+  assert.equal(direct.casesRun, isWindows ? 5 : 6);
+  assert.equal(direct.passed, direct.casesRun);
+  const report = cliJson(0, 'all', root, '--mode', 'standard', '--format', 'json');
+  assert.equal(report.configTorture.length, 1);
+  assert.ok(report.coverage.executedEntrypoints.includes('config-torture:' + report.configTorture[0].target));
+  assert.match(renderMarkdownReport(report), /配置测试/);
 });
 
 temporaryTest('file walker skips dependencies and applies path and rule ignores', root => {
@@ -394,6 +470,85 @@ temporaryTest('CLI fuzzing verifies version drift, invalid-argument handling, st
   }
 });
 
+temporaryTest('recon discovers Python and other project test entrypoints', root => {
+  write(root, 'main.py', 'print("fixture")\n');
+  write(root, 'pytest.ini', '[pytest]\n');
+  write(root, 'tests/test_main.py', 'def test_main():\n    assert True\n');
+  write(root, 'desktop.spec', 'a = Analysis(["main.py"])\n');
+  write(root, 'requirements.txt', 'fastapi\n');
+  write(root, 'Cargo.toml', '[package]\n');
+  write(root, 'go.mod', 'module example.test/fixture\n');
+  write(root, 'package.json', { scripts: { test: 'node --test' } });
+  const config = { testCmd: ['pytest', '-q'], configFiles: ['settings.toml'], entrypoints: ['main.py'], timeoutMs: 4000 };
+  write(root, '.badtest.json', config);
+  const recon = runRecon(root);
+  assert.deepEqual(recon.projectConfig, { exists: true, valid: true, error: null, data: config });
+  assert.deepEqual(recon.entrypoints.pythonMains, ['main.py']);
+  assert.deepEqual(recon.entrypoints.pythonTests, ['pytest.ini', 'tests/test_main.py']);
+  assert.deepEqual(recon.entrypoints.pyinstallerSpecs, ['desktop.spec']);
+  assert.deepEqual(recon.entrypoints.configFiles, ['settings.toml']);
+  assert.ok(recon.archetypes.includes('web-api'));
+  assert.ok(recon.archetypes.includes('desktop-app'));
+  assert.deepEqual(recon.entrypoints.testCommands.map(({ cmd, args }) => [cmd, ...args]), [
+    ['pytest', '-q'], ['pytest'], ['npm', 'test'], ['cargo', 'test'], ['go', 'test', './...'],
+  ]);
+  const yaml = generateCiMatrixYaml(recon);
+  assert.match(yaml, /pip install -r requirements\.txt/);
+  assert.match(yaml, /pytest -q/);
+  assert.doesNotMatch(yaml, /unittest discover/);
+});
+
+temporaryTest('preflight rejects invalid JSON and reports unavailable tools as capability blockers', root => {
+  write(root, '.badtest.json', '{"testCmd": ["pytest"], }');
+  const recon = runRecon(root);
+  assert.equal(recon.projectConfig.valid, false);
+  const invalid = cliJson(2, 'preflight', root, '--fail-on', 'p1');
+  assert.equal(invalid.ok, false);
+  assert.equal(finding(invalid.findings, 'CONFIG_INVALID_JSON', '.badtest.json').status, 'STATIC_DEFECT');
+  const missing = runPreflight(root, {
+    entrypoints: { pythonTests: ['pytest.ini'], pyinstallerSpecs: ['desktop.spec'] },
+    tooling: {},
+  }, { verifyCmd: ['badtest-fixture-missing-tool'] });
+  assert.equal(missing.ok, false);
+  for (const rule of ['PREFLIGHT_MISSING_RUNTIME', 'PREFLIGHT_MISSING_PYTEST', 'PREFLIGHT_MISSING_PYINSTALLER', 'PREFLIGHT_MISSING_TOOL']) {
+    assert.equal(finding(missing.findings, rule).status, 'CAPABILITY_BLOCKER');
+  }
+  assert.equal(buildReportData({ recon, preflight: missing }).counts.P0, 0);
+  assert.equal(computeVerdict([], recon, { preflight: missing }).counts.P2, 3);
+});
+
+temporaryTest('sandbox checks Python syntax in the copy', async root => {
+  write(root, 'main.py', 'def broken(:\n');
+  const result = await runSandbox(root, runRecon(root), { noExec: true });
+  assert.equal(finding(result.findings, 'BUG_PYTHON_SYNTAX', 'main.py').status, 'VERIFIED_FAIL');
+  assert.ok(result.executedEntrypoints.includes('py_compile'));
+  assert.equal(fs.existsSync(path.join(root, '__pycache__')), false);
+}, { skip: !commandExists('python3') && !commandExists('python') });
+
+temporaryTest('sandbox checks spec references and runs quoted explicit commands in the copy', async root => {
+  write(root, 'present.txt', 'fixture');
+  write(root, 'desktop.spec', 'a = Analysis(["missing.py"], datas=[("present.txt", "destination"), ("missing-data", ".")])\n');
+  write(root, 'verify script.cjs', [
+    "const assert = require('node:assert/strict');",
+    "const fs = require('node:fs');",
+    "assert.deepEqual(process.argv.slice(2), ['two words', '']);",
+    "assert.equal(fs.readFileSync('present.txt', 'utf8'), 'fixture');",
+    "assert.equal(process.env.HOME, process.env.USERPROFILE);",
+    "fs.writeFileSync('ran.txt', 'fixture');",
+  ].join('\n'));
+  const recon = runRecon(root);
+  const verifyCmd = `"${process.execPath}" "verify script.cjs" "two words" ""`;
+  const result = await runSandbox(root, recon, { verifyCmd });
+  assert.deepEqual(result.findings.filter(item => item.ruleId === 'PKG_SPEC_MISSING_REF').map(item => item.evidence),
+    ['missing.py', 'missing-data']);
+  assert.equal(result.checks.find(check => check.name === 'verifyCmd').passed, true);
+  assert.ok(result.executedEntrypoints.includes('verifyCmd'));
+  assert.ok(result.skippedEntrypoints.some(({ entry }) => entry === 'desktop.spec'));
+  assert.equal(fs.existsSync(path.join(root, 'ran.txt')), false);
+  const skipped = await runSandbox(root, recon, { verifyCmd, noExec: true });
+  assert.ok(skipped.skippedEntrypoints.some(({ entry }) => entry === 'verifyCmd'));
+});
+
 temporaryTest('sandbox detects bad bin and plugin structure and removes its copy', async root => {
   write(root, 'package.json', { name: 'sandbox-fixture', private: true, bin: './bin.mjs' });
   write(root, 'bin.mjs', 'export const = ;\n');
@@ -473,7 +628,7 @@ temporaryTest('reports merge findings, compute verdicts and write JSON and Markd
     [[{ ...base, severity: 'P1' }], 'CONDITIONAL GO (RISKY)'],
     [[{ ...base, severity: 'P2' }], 'GO (WITH WARNINGS)'],
     [[], 'GO (CLEAN)'],
-  ]) assert.equal(computeVerdict(items, recon, { testedInCi: allPlatforms }).verdict, verdict);
+  ]) assert.equal(computeVerdict(items, recon, { testedInCi: allPlatforms, fuzz: [{ target: 'cli', casesRun: 1 }] }).verdict, verdict);
   const yaml = generateCiMatrixYaml(recon);
   for (const runner of ['ubuntu-latest', 'macos-latest', 'windows-latest']) assert.ok(yaml.includes(runner));
   const data = buildReportData({ findings, recon });
@@ -485,6 +640,28 @@ temporaryTest('reports merge findings, compute verdicts and write JSON and Markd
   assert.match(markdown, /^# badtest /);
   assert.match(markdown, /NO-GO \(BLOCKED\)/);
   assert.match(markdown, /BT-001/);
+});
+
+test('report renders full, partial and static coverage and excludes blocked local checks', () => {
+  const recon = {};
+  const preflight = { ok: true, checks: [], findings: [] };
+  const sandbox = { hostOs: 'linux', checks: [{ passed: true }], executedEntrypoints: ['verifyCmd'] };
+  const full = buildReportData({ recon, sandbox, preflight, targetOs: ['linux'] });
+  assert.equal(full.verdict, 'GO (CLEAN)');
+  assert.equal(full.coverage.level, 'FULL');
+  assert.deepEqual(full.coverage.nativeTestedOs, ['linux']);
+  assert.match(renderMarkdownReport(full), /## 验证覆盖度\n\n- 覆盖级别 · FULL/);
+  assert.match(renderMarkdownReport(full), /Preflight 预检 · 通过/);
+  const partial = buildReportData({ recon, sandbox: { ...sandbox, skippedEntrypoints: [{ entry: 'app.py', reason: 'GUI' }] } });
+  assert.equal(partial.coverage.level, 'PARTIAL');
+  assert.deepEqual(partial.coverage.staticOrSimulatedOs, ['macos', 'windows']);
+  assert.ok(partial.coverage.uncoveredEntrypoints.some(({ entry }) => entry === 'app.py'));
+  const staticOnly = buildReportData({ recon });
+  assert.equal(staticOnly.coverage.level, 'STATIC_ONLY');
+  assert.match(renderMarkdownReport(staticOnly), /未运行动态入口/);
+  const blocked = computeVerdict([], recon, { sandbox: { ...sandbox, checks: [{ passed: false, blocker: true }] } });
+  assert.equal(blocked.osMatrix.linux.testedLocally, false);
+  assert.equal(blocked.osMatrix.linux.status, 'CAPABILITY_BLOCKER');
 });
 
 temporaryTest('CLI rejects invalid flags and directories with concise stderr', root => {
