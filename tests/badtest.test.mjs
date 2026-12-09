@@ -11,6 +11,7 @@ import { tortureConfig } from '../skills/badtest/scripts/lib/config-torture.mjs'
 import { captureHangForensics } from '../skills/badtest/scripts/lib/forensics.mjs';
 import { isRuleSuppressed, walkRepo } from '../skills/badtest/scripts/lib/fs-walk.mjs';
 import { fuzzCli } from '../skills/badtest/scripts/lib/fuzz-cli.mjs';
+import { runLifecycle } from '../skills/badtest/scripts/lib/lifecycle.mjs';
 import { runPreflight } from '../skills/badtest/scripts/lib/preflight.mjs';
 import { runRecon } from '../skills/badtest/scripts/lib/recon.mjs';
 import { buildReportData, computeVerdict, deduplicateFindings, generateCiMatrixYaml, renderMarkdownReport, writeReports } from '../skills/badtest/scripts/lib/report.mjs';
@@ -139,10 +140,85 @@ temporaryTest('config torture detects uncaught JSON failures and accepts recover
   await assert.rejects(tortureConfig(process.execPath, [resilient], { configFiles: ['../outside.json'] }), /相对文件路径/);
 });
 
+temporaryTest('config torture strictly checks nonzero exits and permits explicit graceful rejection', async root => {
+  const script = write(root, 'reject.mjs', 'console.error("Configuration rejected"); process.exitCode = 1;');
+  const strict = await tortureConfig(process.execPath, [script]);
+  assert.equal(strict.passed, 0);
+  assert.equal(finding(strict.findings, 'FOOL_CONFIG_RECOVERY_FAILED').severity, 'P1-Critical');
+  const concurrentFailures = strict.findings.filter(({ ruleId }) => ruleId === 'FOOL_CONCURRENT_SAVE_FAIL');
+  assert.equal(concurrentFailures.length, 3);
+  assert.ok(concurrentFailures.every(({ severity, status }) => severity === 'P1-Critical' && status === 'VERIFIED_FAIL'));
+  const relaxed = await tortureConfig(process.execPath, [script], { allowGracefulReject: true });
+  assert.equal(relaxed.passed, relaxed.casesRun - 1);
+  assert.ok(relaxed.findings.every(({ ruleId }) => ruleId === 'FOOL_CONCURRENT_SAVE_FAIL'));
+});
+
+temporaryTest('config torture detects corrupt saves and lost writes and accepts all three markers', async root => {
+  const prefix = [
+    'import fs from "node:fs";',
+    'const { BADTEST_CONFIG_FILE: file, BADTEST_INSTANCE_ID: id } = process.env;',
+    'if (!file) process.exit(0);',
+  ].join('\n') + '\n';
+  const corrupt = write(root, 'corrupt.mjs', prefix + 'fs.writeFileSync(file, "{");');
+  const lost = write(root, 'lost.mjs', prefix + 'fs.writeFileSync(file, JSON.stringify({ writes: { [id]: true } }));');
+  const clean = write(root, 'clean.mjs', prefix + [
+    'const lock = file + ".lock";',
+    'while (true) {',
+    '  try { fs.mkdirSync(lock); break; }',
+    '  catch (error) { if (error.code !== "EEXIST") throw error; }',
+    '  await new Promise(resolve => setTimeout(resolve, 10));',
+    '}',
+    'try {',
+    '  const config = JSON.parse(fs.readFileSync(file, "utf8"));',
+    '  config.writes[id] = true;',
+    '  fs.writeFileSync(file, JSON.stringify(config));',
+    '} finally { fs.rmdirSync(lock); }',
+  ].join('\n'));
+  const corrupted = await tortureConfig(process.execPath, [corrupt]);
+  assert.equal(finding(corrupted.findings, 'FOOL_CONFIG_CORRUPTED_ON_SAVE').severity, 'P0-Blocker');
+  assert.deepEqual(corrupted.configIntegrity, [{ file: 'config.json', exists: true, validJson: false, modified: true, size: 1 }]);
+  const lostUpdate = await tortureConfig(process.execPath, [lost]);
+  assert.equal(finding(lostUpdate.findings, 'FOOL_CONFIG_LOST_UPDATE').severity, 'P1-Critical');
+  const unchanged = await tortureConfig(process.execPath, ['-e', ''], { expectWrite: true });
+  assert.equal(unchanged.configIntegrity[0].modified, false);
+  finding(unchanged.findings, 'FOOL_CONFIG_LOST_UPDATE');
+  const saved = await tortureConfig(process.execPath, [clean], { expectWrite: true });
+  assert.equal(saved.passed, saved.casesRun);
+  assert.deepEqual(saved.findings, []);
+  assert.equal(saved.configIntegrity[0].validJson, true);
+  assert.equal(saved.configIntegrity[0].modified, true);
+});
+
+temporaryTest('lifecycle records intermittent failures and timeout forensics in round order', async root => {
+  const flaky = write(root, 'flaky.mjs', [
+    'console.log(process.env.BADTEST_ROUND + "/" + process.env.BADTEST_TOTAL_ROUNDS);',
+    'if (process.env.BADTEST_ROUND === "2") process.exitCode = 1;',
+  ].join('\n'));
+  const result = await runLifecycle(process.execPath, [flaky], { repeat: 4, forensicsDir: root, label: 'flaky app' });
+  assert.equal(result.casesRun, 4);
+  assert.equal(result.passed, 3);
+  assert.equal(result.failed, 1);
+  assert.equal(finding(result.findings, 'CLI_FLAKY_FAILURE').severity, 'P1-Critical');
+  assert.deepEqual(result.rounds.map(({ round, code, stdoutTail }) => [round, code, stdoutTail.trim()]),
+    [[1, 0, '1/4'], [2, 1, '2/4'], [3, 0, '3/4'], [4, 0, '4/4']]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'lifecycle-rounds-flaky-app.json'), 'utf8')), result.rounds);
+  const hanging = await runLifecycle(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    repeat: 1, timeoutMs: 150, forensicsDir: root, label: 'hanging app',
+  });
+  assert.equal(hanging.rounds[0].timedOut, true);
+  const hangFinding = finding(hanging.findings, 'LIFECYCLE_HANG');
+  assert.equal(hangFinding.forensics.artifactPath, hanging.rounds[0].forensicsPath);
+  assert.ok(fs.existsSync(hanging.rounds[0].forensicsPath));
+  const failed = await runLifecycle(process.execPath, ['-e', 'process.exitCode = 1'], { repeat: 2 });
+  assert.equal(failed.failed, 2);
+  finding(failed.findings, 'LIFECYCLE_FAILED');
+  assert.ok(!failed.findings.some(({ ruleId }) => ruleId === 'CLI_FLAKY_FAILURE'));
+});
+
 temporaryTest('CLI fuzz detects intermittent startup failures over four rounds', async root => {
   const script = write(root, 'flaky.mjs', [
     'import fs from "node:fs";',
-    'if (process.argv[2] === "--help") {',
+    'if (process.argv[2] === undefined || process.argv[2] === "--help") {',
     '  if (fs.existsSync("state")) { fs.unlinkSync("state"); process.exitCode = 1; }',
     '  else { fs.writeFileSync("state", "1"); console.log("Usage"); }',
     '} else { console.error("Unknown option"); process.exitCode = 1; }',
@@ -150,7 +226,9 @@ temporaryTest('CLI fuzz detects intermittent startup failures over four rounds',
   const result = await fuzzCli(process.execPath, [script], { mode: 'quick', repeat: 4 });
   assert.match(finding(result.findings, 'CLI_FLAKY_FAILURE').evidence, /2\/4/);
   assert.deepEqual(result.rounds.map(({ round, caseName, code }) => [round, caseName, code]),
-    [[1, 'help', 0], [2, 'help', 1], [3, 'help', 0], [4, 'help', 1]]);
+    [[1, 'repeat', 0], [2, 'repeat', 1], [3, 'repeat', 0], [4, 'repeat', 1]]);
+  const help = await fuzzCli(process.execPath, [script], { mode: 'quick', repeat: 2, repeatArgs: ['--help'] });
+  assert.deepEqual(help.rounds.map(({ caseName, code }) => [caseName, code]), [['help', 0], ['help', 1]]);
 });
 
 temporaryTest('CLI validates repeat bounds and runs config torture through both entrypoints', root => {
@@ -164,14 +242,24 @@ temporaryTest('CLI validates repeat bounds and runs config torture through both 
   }
   write(root, 'read-config.mjs',
     'import fs from "node:fs";\ntry { JSON.parse(fs.readFileSync("settings.json", "utf8")); } catch {}');
-  write(root, '.badtest.json', { startCmd: [process.execPath, 'read-config.mjs'], configFiles: ['settings.json'] });
+  write(root, '.badtest.json', {
+    startCmd: [process.execPath, 'read-config.mjs'],
+    lifecycleCmd: [process.execPath, 'read-config.mjs'],
+    configFiles: ['settings.json'],
+  });
   const direct = cliJson(0, 'config-torture', root, '--mode', 'quick', '--config-file', 'settings.json');
   assert.equal(direct.casesRun, isWindows ? 5 : 6);
   assert.equal(direct.passed, direct.casesRun);
   const report = cliJson(0, 'all', root, '--mode', 'standard', '--format', 'json');
   assert.equal(report.configTorture.length, 1);
   assert.ok(report.coverage.executedEntrypoints.includes('config-torture:' + report.configTorture[0].target));
-  assert.match(renderMarkdownReport(report), /配置测试/);
+  assert.equal(report.lifecycle[0].passed, 5);
+  assert.ok(report.coverage.executedEntrypoints.includes('lifecycle:' + report.lifecycle[0].target));
+  const markdown = renderMarkdownReport(report);
+  assert.match(markdown, /配置测试/);
+  assert.match(markdown, /生命周期测试[\s\S]*第 5 轮/);
+  const lifecycle = cliJson(0, 'lifecycle', root, '--cmd', process.execPath, '--args', 'read-config.mjs', '--repeat', '2');
+  assert.equal(lifecycle.passed, 2);
 });
 
 temporaryTest('file walker skips dependencies and applies path and rule ignores', root => {
@@ -580,7 +668,10 @@ temporaryTest('sandbox checks nested exports and type entries in the package tar
   write(root, 'package.json', { files: ['included.mjs'] });
   const failed = await runSandbox(root, runRecon(root));
   assert.equal(finding(failed.findings, 'PKG_PACK_FAILED', 'package.json').status, 'VERIFIED_FAIL');
-  assert.equal(computeVerdict(failed.findings, {}, { sandbox: failed }).osMatrix[failed.hostOs].testedLocally, false);
+  const failedVerdict = computeVerdict(failed.findings, {}, { sandbox: failed });
+  assert.equal(failedVerdict.osMatrix[failed.hostOs].testedLocally, true);
+  assert.equal(failedVerdict.osMatrix[failed.hostOs].status, 'VERIFIED_FAIL');
+  assert.notEqual(failedVerdict.verdict, 'GO (CLEAN)');
 }, { skip: !commandExists('npm') });
 
 temporaryTest('CLI fuzz masks sensitive args and reports invalid version output', async root => {
@@ -662,6 +753,24 @@ test('report renders full, partial and static coverage and excludes blocked loca
   const blocked = computeVerdict([], recon, { sandbox: { ...sandbox, checks: [{ passed: false, blocker: true }] } });
   assert.equal(blocked.osMatrix.linux.testedLocally, false);
   assert.equal(blocked.osMatrix.linux.status, 'CAPABILITY_BLOCKER');
+});
+
+test('report requires behavioral evidence and counts failed local pytest as native testing', () => {
+  const syntax = buildReportData({
+    recon: {}, targetOs: ['linux'],
+    sandbox: { hostOs: 'linux', checks: [{ passed: true }], executedEntrypoints: ['py_compile app.py'] },
+  });
+  assert.equal(syntax.coverage.level, 'PARTIAL');
+  assert.equal(syntax.verdict, 'GO (WITH WARNINGS)');
+  assert.ok(syntax.coverage.uncoveredEntrypoints.some(({ entry }) => entry === 'runtime-tests'));
+  assert.notEqual(syntax.osMatrix.linux.status, 'VERIFIED_PASS');
+  const failed = buildReportData({
+    recon: {}, targetOs: ['linux'],
+    sandbox: { hostOs: 'linux', checks: [{ passed: false }], executedEntrypoints: ['pytest'] },
+  });
+  assert.deepEqual(failed.coverage.nativeTestedOs, ['linux']);
+  assert.deepEqual(failed.coverage.staticOrSimulatedOs, []);
+  assert.equal(failed.osMatrix.linux.status, 'VERIFIED_FAIL');
 });
 
 temporaryTest('CLI rejects invalid flags and directories with concise stderr', root => {

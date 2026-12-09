@@ -6,6 +6,7 @@ import { extractClaims } from './lib/claims.mjs';
 import { tortureConfig } from './lib/config-torture.mjs';
 import { loadBadtestIgnore, walkRepo } from './lib/fs-walk.mjs';
 import { fuzzCli } from './lib/fuzz-cli.mjs';
+import { runLifecycle } from './lib/lifecycle.mjs';
 import { isRelativeCommand, parseVerifyCommand, runPreflight } from './lib/preflight.mjs';
 import { runRecon } from './lib/recon.mjs';
 import { buildReportData, deduplicateFindings, normalizeSeverity, renderMarkdownReport, writeReports } from './lib/report.mjs';
@@ -13,7 +14,7 @@ import { scanOsRules } from './lib/rules-os.mjs';
 import { scanReleaseRules } from './lib/rules-release.mjs';
 import { runSandbox } from './lib/sandbox.mjs';
 
-const commands = ['recon', 'preflight', 'claims', 'scan', 'fuzz', 'config-torture', 'sandbox', 'report', 'all'];
+const commands = ['recon', 'preflight', 'claims', 'scan', 'fuzz', 'config-torture', 'lifecycle', 'sandbox', 'report', 'all'];
 const systems = ['macos', 'windows', 'linux'];
 const valueFlags = new Set(['mode', 'os', 'out', 'format', 'cmd', 'args', 'input', 'extra', 'timeout',
   'fail-on', 'verify-cmd', 'config-file', 'repeat', 'forensics-dir']);
@@ -21,6 +22,7 @@ const booleanFlags = new Map([
   ['--help', 'help'], ['-h', 'help'], ['--version', 'version'], ['-v', 'version'],
   ['--container', 'container'], ['--keep-sandbox', 'keepSandbox'],
   ['--no-exec', 'noExec'], ['--allow-host-fuzz', 'allowHostFuzz'],
+  ['--allow-graceful-reject', 'allow-graceful-reject'],
 ]);
 
 const help = `用法  badtest <子命令> [目录] [选项]
@@ -32,6 +34,7 @@ const help = `用法  badtest <子命令> [目录] [选项]
   scan       运行静态检查
   fuzz       测试 CLI 的参数与标准输入
   config-torture  测试配置损坏、只读与并发保存
+  lifecycle  重复运行启动命令并记录每轮结果
   sandbox    在临时副本中检查打包与语法
   report     根据检查数据生成报告
   all        运行检查并生成报告
@@ -44,11 +47,12 @@ const help = `用法  badtest <子命令> [目录] [选项]
   --cmd <命令>  --args <逗号分隔的参数>
   --verify-cmd <命令>   在沙箱中运行指定的验证命令
   --config-file <路径>  逗号分隔的沙箱内相对配置路径
-  --repeat <1..50>     重复运行 CLI 启动帮助检查
+  --repeat <1..50>     重复运行启动命令（lifecycle 默认 5 轮）
+  --allow-graceful-reject  配置恢复时允许带错误提示的非零退出
   --forensics-dir <目录>  保存超时进程的诊断
   --input <JSON 文件>  --extra <发现列表 JSON 文件>
   --container  --keep-sandbox  --timeout <毫秒>
-  --no-exec            跳过本机 CLI 模糊测试、配置测试、pytest 和验证命令
+  --no-exec            跳过本机 CLI 模糊测试、配置测试、生命周期测试、pytest 和验证命令
   --allow-host-fuzz    all 使用 --container 时允许本机 CLI 模糊测试
   --fail-on p0|p1|none
   --help, -h  --version, -v`;
@@ -87,7 +91,7 @@ function parseArgs(args) {
   const targetOs = flags.os ? [...new Set(flags.os.split(','))] : systems;
   const failOn = flags['fail-on'] ?? 'none';
   const timeoutMs = flags.timeout === undefined ? undefined : Number(flags.timeout);
-  const repeat = flags.repeat === undefined ? 1 : Number(flags.repeat);
+  const repeat = flags.repeat === undefined ? undefined : Number(flags.repeat);
   if (!['quick', 'standard', 'nuclear'].includes(mode)) throw new Error('--mode 必须是 quick、standard 或 nuclear。');
   if (targetOs.some((target) => !systems.includes(target))) throw new Error('--os 只能包含 macos、windows、linux，以逗号分隔。');
   if (!['json', 'md', 'both', 'summary'].includes(format)) throw new Error('--format 必须是 json、md、both 或 summary。');
@@ -106,9 +110,9 @@ function parseArgs(args) {
   return { ...flags, command, directory, mode, format, targetOs, failOn, timeoutMs, repeat };
 }
 
-function configEntrypoint(rootDir, recon, options) {
+function resolveEntrypoint(rootDir, options, configuredCommand) {
   const [cmd, ...args] = options.cmd ? [options.cmd, ...(options.args?.split(',') ?? [])] :
-    parseVerifyCommand(recon.projectConfig?.data?.startCmd);
+    parseVerifyCommand(configuredCommand);
   if (cmd) {
     const command = isRelativeCommand(cmd) ? path.resolve(rootDir, cmd) : cmd;
     const script = args[0];
@@ -118,6 +122,12 @@ function configEntrypoint(rootDir, recon, options) {
     }
     return { cmd: command, args };
   }
+  return null;
+}
+
+function configEntrypoint(rootDir, recon, options) {
+  const entry = resolveEntrypoint(rootDir, options, recon.projectConfig?.data?.startCmd);
+  if (entry) return entry;
   const bin = recon.entrypoints?.bins?.find((file) =>
     /\.[cm]?js$/i.test(file) && fs.statSync(path.resolve(rootDir, file), { throwIfNoEntry: false })?.isFile());
   return bin ? { cmd: process.execPath, args: [path.resolve(rootDir, bin)], label: bin } : null;
@@ -171,7 +181,7 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 async function main(args) {
   const options = parseArgs(args);
   if (options.version) {
-    let version = '0.2.0';
+    let version = '0.2.1';
     for (const rel of ['../../../package.json', '../package.json']) {
       const candidate = fileURLToPath(new URL(rel, import.meta.url));
       if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) {
@@ -200,8 +210,9 @@ async function main(args) {
     throw new Error('--input 需要检查数据对象或发现列表。');
   }
 
-  const walk = (command === 'fuzz' && options.cmd) || (command === 'report' && input?.recon) ? null : walkRepo(rootDir);
-  const recon = command === 'fuzz' && options.cmd ? {} : command === 'report' && input?.recon ? input.recon : runRecon(rootDir, walk);
+  const explicitCli = ['fuzz', 'lifecycle'].includes(command) && options.cmd;
+  const walk = explicitCli || (command === 'report' && input?.recon) ? null : walkRepo(rootDir);
+  const recon = explicitCli ? {} : command === 'report' && input?.recon ? input.recon : runRecon(rootDir, walk);
   const verifyCmd = options['verify-cmd'];
   const preflight = command === 'all' || command === 'preflight' ? runPreflight(rootDir, recon, { verifyCmd }) :
     command === 'report' ? input?.preflight ?? null : null;
@@ -213,6 +224,7 @@ async function main(args) {
   let claims = command === 'report' ? input?.claims ?? [] : [];
   let fuzz = command === 'report' ? input?.fuzz ?? [] : [];
   const configTorture = command === 'report' ? input?.configTorture ?? [] : [];
+  const lifecycle = command === 'report' ? input?.lifecycle ?? [] : [];
   let sandbox = command === 'report' ? input?.sandbox ?? null : null;
   let output = command === 'preflight' ? preflight : recon;
 
@@ -259,6 +271,9 @@ async function main(args) {
   }
 
   const projectConfig = recon.projectConfig?.data;
+  const configuredTimeout = projectConfig?.timeoutMs;
+  const projectTimeout = Number.isInteger(configuredTimeout) && configuredTimeout >= 1 &&
+    configuredTimeout <= 2147483647 ? configuredTimeout : undefined;
   if (command === 'config-torture' ||
       (command === 'all' && mode !== 'quick' && !options.noExec && projectConfig?.configFiles?.length)) {
     const entry = configEntrypoint(rootDir, recon, options);
@@ -268,18 +283,30 @@ async function main(args) {
     if (entry && !controller.signal.aborted) {
       const configFiles = options['config-file']?.split(',').map((file) => file.trim()) ??
         (Array.isArray(projectConfig?.configFiles) ? projectConfig.configFiles : undefined);
-      const configuredTimeout = projectConfig?.timeoutMs;
-      const tortureTimeout = Number.isInteger(configuredTimeout) && configuredTimeout >= 1 &&
-        configuredTimeout <= 2147483647 ? configuredTimeout : undefined;
       output = await tortureConfig(entry.cmd, entry.args, {
-        ...fuzzOptions, timeoutMs: timeoutMs ?? tortureTimeout, configFiles, label: entry.label,
+        ...fuzzOptions, timeoutMs: timeoutMs ?? projectTimeout, configFiles, label: entry.label,
+        allowGracefulReject: Boolean(options['allow-graceful-reject']),
       });
       configTorture.push(output);
     }
   }
 
+  if (command === 'lifecycle' ||
+      (command === 'all' && mode !== 'quick' && !options.noExec && projectConfig?.lifecycleCmd)) {
+    const standalone = command === 'lifecycle';
+    const configuredCommand = projectConfig?.lifecycleCmd ?? (standalone ? projectConfig?.startCmd : undefined);
+    const entry = resolveEntrypoint(rootDir, standalone ? options : {}, configuredCommand);
+    if (!entry && standalone) {
+      throw new Error('未检测到生命周期入口，请设置 lifecycleCmd、startCmd 或通过 --cmd <命令> 指定。');
+    }
+    if (entry && !controller.signal.aborted) {
+      output = await runLifecycle(entry.cmd, entry.args, { ...fuzzOptions, timeoutMs: timeoutMs ?? projectTimeout });
+      lifecycle.push(output);
+    }
+  }
+
   if (controller.signal.aborted) return;
-  const data = buildReportData({ recon, claims, findings, fuzz, configTorture, sandbox, preflight, mode, targetOs });
+  const data = buildReportData({ recon, claims, findings, fuzz, configTorture, lifecycle, sandbox, preflight, mode, targetOs });
   const isReport = command === 'all' || command === 'report';
   const reportFormat = options.format === 'md' || options.format === 'summary';
   printResult(isReport || reportFormat ? data : output, options, isReport);

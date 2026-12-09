@@ -51,6 +51,7 @@ node skills/badtest/scripts/badtest.mjs all . --mode standard --format summary
 | `scan` | 发现静态缺陷 |
 | `fuzz` | 验证有界输入与错误路径 |
 | `config-torture` | 验证损坏配置恢复、只读配置与并发保存 |
+| `lifecycle` | 重复运行启动命令并记录每轮结果，默认 5 轮 |
 | `sandbox` | 在隔离环境运行入口 |
 | `report` | 汇总发现与发布判定 |
 | `all` | 运行组合流程 |
@@ -58,9 +59,10 @@ node skills/badtest/scripts/badtest.mjs all . --mode standard --format summary
 - 模式通过 `--mode quick|standard|nuclear` 选择。quick 用于快速检查，standard 覆盖常规发布，nuclear 扩展平台与恢复验证。
 - `--os macos,windows,linux` 设置平台范围，`--out <dir>` 与 `--format json|md|both|summary` 控制报告输出。
 - `--cmd <cmd>`、`--args <a,b>`、`--input <json>` 提供受控运行输入。
-- `--verify-cmd <cmd>` 指定沙箱验证命令，`--repeat <1..50>` 重复运行 CLI 启动帮助检查。
+- `--verify-cmd <cmd>` 指定沙箱验证命令，`--repeat <1..50>` 设置 CLI 启动复测轮数。
 - `--config-file <a,b>` 指定沙箱内的相对配置路径，`--forensics-dir <dir>` 保存超时诊断。未指定诊断目录时使用 `--out`。
-- `--container`（本机 CLI 模糊测试需要 `--allow-host-fuzz`）、`--no-exec`（跳过本机模糊测试、配置测试、pytest 与验证命令）、`--keep-sandbox`、`--timeout <ms>` 控制隔离运行。
+- `--allow-graceful-reject` 允许配置恢复场景以非零退出码拒绝输入，要求 stderr 提供提示且无原始异常堆栈。
+- `--container`（本机 CLI 模糊测试需要 `--allow-host-fuzz`）、`--no-exec`（跳过本机模糊测试、配置测试、生命周期测试、pytest 与验证命令）、`--keep-sandbox`、`--timeout <ms>` 控制隔离运行。
 - `--extra <json>` 合并语义发现，`--fail-on p0|p1|none` 设置退出门槛。
 - `--help` / `-h` 查看帮助，`--version` / `-v` 查看版本。
 
@@ -70,7 +72,7 @@ node skills/badtest/scripts/badtest.mjs all . --mode standard --format summary
 
 用 [badtestignore.example](./skills/badtest/resources/badtestignore.example) 创建 `.badtestignore`。对确认为误报的单项，在源文件用 `badtest-ignore: RULE_ID (原因)` 记录抑制。
 
-需要在 `all --mode standard` 中自动运行配置测试时，配置 `configFiles`，并提供 `startCmd` 或保留可检测的 JavaScript bin 入口。[badtest.json.example](./skills/badtest/resources/badtest.json.example)
+需要在 `all --mode standard` 中自动运行配置测试时，配置 `configFiles`，并提供 `startCmd` 或保留可检测的 JavaScript bin 入口。配置 `lifecycleCmd` 可自动复测启动命令。[badtest.json.example](./skills/badtest/resources/badtest.json.example)
 
 发布判决分为四档：**`NO-GO (BLOCKED)`**（存在高置信度/实测 `P0`）、**`CONDITIONAL GO (RISKY)`**（存在 `P1`）、**`GO (WITH WARNINGS)`**（存在 `P2`/`P3` 或未实测目标 OS）、**`GO (CLEAN)`**（零缺陷且三端均已验证/CI 覆盖）。详见[报告模板](./skills/badtest/references/report-template.md)。
 

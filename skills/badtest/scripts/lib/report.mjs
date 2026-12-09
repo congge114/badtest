@@ -14,6 +14,7 @@ export const normalizeSeverity = (sev) => shortSeverity[sev] ?? 'P3-Minor';
 const statuses = ['VERIFIED_FAIL', 'CAPABILITY_BLOCKER', 'STATIC_DEFECT', 'UNVERIFIED_NEEDS_OS'];
 const allOs = ['macos', 'windows', 'linux'];
 const rank = (values, value) => values.includes(value) ? values.indexOf(value) : values.length;
+const isSyntaxOnly = (entry) => /^(?:py_compile|node --check|sh -n|bash -n|PyInstaller \.spec)/i.test(entry);
 
 export function deduplicateFindings(findings) {
   const unique = new Map();
@@ -42,8 +43,9 @@ export function deduplicateFindings(findings) {
 }
 
 export function computeVerdict(findings, recon, opts = {}) {
-  const { preflight = null, sandbox, fuzz = [], configTorture = [], targetOs = allOs } = opts;
-  if (preflight?.findings?.length) findings = deduplicateFindings([...findings, ...preflight.findings]);
+  const { preflight = null, sandbox, fuzz = [], configTorture = [], lifecycle = [], targetOs = allOs } = opts;
+  const additionalFindings = [...(preflight?.findings ?? []), ...lifecycle.flatMap((item) => item.findings ?? [])];
+  if (additionalFindings.length) findings = deduplicateFindings([...findings, ...additionalFindings]);
   const counts = { P0: 0, P1: 0, P2: 0, P3: 0, byCategory: Object.create(null) };
   for (const raw of findings) {
     const key = sevKey(raw.severity);
@@ -57,12 +59,15 @@ export function computeVerdict(findings, recon, opts = {}) {
     ({ darwin: 'macos', win32: 'windows', linux: 'linux' }[recon.host?.platform ?? process.platform] || 'linux');
   const localChecks = sandbox?.checks ?? [];
   const localBlockers = localChecks.filter(({ blocker }) => blocker === true).length;
-  const testedLocally = Boolean(localChecks.length || [...fuzz, ...configTorture].some((item) => item.casesRun)) &&
-    localChecks.every(({ passed, blocker }) => passed && blocker !== true);
+  const executedLocalChecks = localChecks.filter(({ blocker }) => blocker !== true);
+  const dynamicRuns = [...fuzz, ...configTorture, ...lifecycle];
+  const executedLocally = Boolean(executedLocalChecks.length || dynamicRuns.some((item) => item.casesRun));
+  const failedLocally = executedLocalChecks.some(({ passed }) => !passed) ||
+    dynamicRuns.some((item) => item.findings?.some((finding) => finding.status === 'VERIFIED_FAIL'));
   const osMatrix = Object.fromEntries(targetOs.map((target) => {
     const applicable = findings.filter(({ os }) => !os?.length || os.includes(target));
     const matrix = {
-      testedLocally: target === localOs && testedLocally,
+      testedLocally: target === localOs && executedLocally,
       testedInContainer: target === 'linux' && Boolean(sandbox?.container?.checks?.some((item) => item.passed)),
       testedInCi: Boolean(opts.testedInCi?.includes(target)),
       configuredInCi: Boolean((recon.ci?.configuredOs ?? recon.ci?.testedOs)?.includes(target)),
@@ -72,8 +77,9 @@ export function computeVerdict(findings, recon, opts = {}) {
       minors: applicable.filter(({ severity }) => ['P2', 'P3'].includes(sevKey(severity))).length,
     };
     if (target === localOs) matrix.blockers = Math.max(matrix.blockers, localBlockers);
-    matrix.status = statuses.slice(0, 3).find((status) => status === 'CAPABILITY_BLOCKER'
-      ? matrix.blockers > 0 : applicable.some((item) => item.status === status)) ??
+    matrix.status = target === localOs && failedLocally ? 'VERIFIED_FAIL' :
+      statuses.slice(0, 3).find((status) => status === 'CAPABILITY_BLOCKER'
+        ? matrix.blockers > 0 : applicable.some((item) => item.status === status)) ??
       (matrix.testedLocally || matrix.testedInContainer || matrix.testedInCi ? 'VERIFIED_PASS' : 'UNVERIFIED_NEEDS_OS');
     return [target, matrix];
   }));
@@ -86,12 +92,19 @@ export function computeVerdict(findings, recon, opts = {}) {
   const executedEntrypoints = [...new Set([
     ...(sandbox?.executedEntrypoints ?? []), ...fuzz.map(({ target }) => 'fuzz:' + target),
     ...configTorture.map(({ target }) => 'config-torture:' + target),
+    ...lifecycle.map(({ target }) => 'lifecycle:' + target),
   ])];
+  const hasBehavioral = executedEntrypoints.some((entry) => !isSyntaxOnly(entry)) ||
+    Object.values(osMatrix).some((row) => row.testedInContainer || row.testedInCi);
+  if (!hasBehavioral && osMatrix[localOs]?.status === 'VERIFIED_PASS') {
+    osMatrix[localOs].status = 'UNVERIFIED_NEEDS_OS';
+  }
   const uncoveredEntrypoints = [
     ...(sandbox?.skippedEntrypoints ?? []),
     ...staticOrSimulatedOs.map(entry => ({ entry, reason: '仅静态检查或模拟验证' })),
   ];
   if (!executedEntrypoints.length) uncoveredEntrypoints.push({ entry: '动态入口', reason: '未运行动态入口' });
+  else if (!hasBehavioral) uncoveredEntrypoints.push({ entry: 'runtime-tests', reason: '仅执行语法检查，未运行功能或动态测试' });
   const level = !executedEntrypoints.length ? 'STATIC_ONLY' : uncoveredEntrypoints.length ? 'PARTIAL' : 'FULL';
   const coverage = { level, nativeTestedOs, staticOrSimulatedOs, executedEntrypoints, uncoveredEntrypoints };
 
@@ -101,7 +114,7 @@ export function computeVerdict(findings, recon, opts = {}) {
     verdict = 'NO-GO (BLOCKED)';
   } else if (P1) {
     verdict = 'CONDITIONAL GO (RISKY)';
-  } else if (P2 || P3 || localBlockers || level !== 'FULL') {
+  } else if (P2 || P3 || localBlockers || failedLocally || level !== 'FULL') {
     verdict = 'GO (WITH WARNINGS)';
   }
   return { counts, score, osMatrix, verdict, coverage };
@@ -145,22 +158,24 @@ export function generateCiMatrixYaml(recon) {
 }
 
 export function buildReportData({
-  recon, claims = [], findings = [], fuzz = [], configTorture = [], sandbox = null, preflight = null,
+  recon, claims = [], findings = [], fuzz = [], configTorture = [], lifecycle = [], sandbox = null, preflight = null,
   mode = 'standard', targetOs = allOs, generatedAt = new Date().toISOString(),
 }) {
   const fuzzRuns = Array.isArray(fuzz) ? fuzz : [fuzz].filter(Boolean);
   const configRuns = Array.isArray(configTorture) ? configTorture : [configTorture].filter(Boolean);
+  const lifecycleRuns = Array.isArray(lifecycle) ? lifecycle : [lifecycle].filter(Boolean);
   const claimList = Array.isArray(claims) ? claims : claims?.claims ?? [];
   const allFindings = [
     ...findings, ...(claims?.findings ?? []), ...fuzzRuns.flatMap((item) => item.findings ?? []),
     ...configRuns.flatMap((item) => item.findings ?? []),
+    ...lifecycleRuns.flatMap((item) => item.findings ?? []),
     ...(sandbox?.findings ?? []),
   ];
   const combined = deduplicateFindings([...allFindings, ...(preflight?.findings ?? [])]);
   return {
     generatedAt, mode, targetOs, recon, claims: claimList, findings: combined, fuzz: fuzzRuns,
-    configTorture: configRuns, sandbox, preflight,
-    ...computeVerdict(combined, recon, { targetOs, fuzz: fuzzRuns, configTorture: configRuns, sandbox }),
+    configTorture: configRuns, lifecycle: lifecycleRuns, sandbox, preflight,
+    ...computeVerdict(combined, recon, { targetOs, fuzz: fuzzRuns, configTorture: configRuns, lifecycle: lifecycleRuns, sandbox }),
     ciMatrixYaml: recon.ci?.has3OsMatrix ? null : generateCiMatrixYaml(recon),
   };
 }
@@ -172,7 +187,7 @@ function markdownValue(value) {
 }
 
 export function renderMarkdownReport(reportData) {
-  const { verdict, score, counts, osMatrix, claims, sandbox, fuzz, configTorture = [], findings,
+  const { verdict, score, counts, osMatrix, claims, sandbox, fuzz, configTorture = [], lifecycle = [], findings,
     ciMatrixYaml, coverage, preflight } = reportData;
   const list = values => values.length ? values.map(markdownValue).join('、') : '无';
   const preflightStatus = preflight == null ? '未运行' : !preflight.ok ? '未通过' :
@@ -216,12 +231,19 @@ export function renderMarkdownReport(reportData) {
       ? '- 容器检查 ' + container.checks.filter((check) => check.passed).length + '/' + container.checks.length + ' 项通过。'
       : '- 容器 ' + markdownValue(container.reason));
   }
-  if (!fuzz.length && !configTorture.length) lines.push('- 动态测试未运行。');
+  if (!fuzz.length && !configTorture.length && !lifecycle.length) lines.push('- 动态测试未运行。');
   for (const item of fuzz) lines.push('- ' + markdownValue(item.target) + ' · ' + item.passed + '/' + item.casesRun + ' 项通过。');
   for (const item of configTorture) {
     lines.push('- 配置测试 ' + markdownValue(item.target) + ' · ' + item.passed + '/' + item.casesRun + ' 项通过。');
   }
-  for (const item of [...fuzz, ...configTorture]) {
+  for (const item of lifecycle) {
+    lines.push('- 生命周期测试 ' + markdownValue(item.target) + ' · ' + item.passed + '/' + item.casesRun + ' 轮通过。');
+    for (const round of item.rounds ?? []) {
+      const status = round.timedOut ? '超时' : round.spawnError || round.signal || '退出码 ' + round.code;
+      lines.push('  - 第 ' + round.round + ' 轮 · ' + markdownValue(status) + ' · ' + round.durationMs + ' ms');
+    }
+  }
+  for (const item of [...fuzz, ...configTorture, ...lifecycle]) {
     for (const capture of item.forensics ?? []) {
       const detail = capture.artifactPath ?? (capture.processTree ? '已采集进程快照' : '未取得进程快照');
       lines.push('- 超时诊断 ' + markdownValue(item.target) + ' · PID ' + markdownValue(capture.pid) +

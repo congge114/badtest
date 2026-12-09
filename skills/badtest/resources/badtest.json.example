@@ -1,6 +1,7 @@
 {
   "testCmd": ["npm", "test"],
   "startCmd": ["node", "bin/app.mjs"],
+  "lifecycleCmd": ["node", "bin/app.mjs", "--once"],
   "configFiles": ["config.json", "config/settings.json"],
   "timeoutMs": 4000
 }

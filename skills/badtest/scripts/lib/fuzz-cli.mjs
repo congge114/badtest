@@ -32,6 +32,7 @@ function formatRepro(cmd, args) {
 
 export function runCase(cmd, args, {
   cwd, env, timeoutMs, input = '', interrupt = false, signal: abortSignal, name, forensicsDir,
+  captureSample = (process.platform === 'darwin'),
 }) {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -55,7 +56,7 @@ export function runCase(cmd, args, {
         ...(interrupted ? ['已发送 SIGINT'] : []),
         '超过 ' + timeoutMs + 'ms，采集诊断后发送 SIGKILL',
       ];
-      forensics = captureHangForensics(child.pid, { forensicsDir, label: name, lastStdout, lastStderr, actionLog });
+      forensics = captureHangForensics(child.pid, { forensicsDir, label: name, lastStdout, lastStderr, actionLog, captureSample });
       stop();
     }, timeoutMs);
     abortSignal?.addEventListener('abort', stop, { once: true });
@@ -85,7 +86,7 @@ export function runCase(cmd, args, {
 
 export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
   const { mode = 'standard', timeoutMs = 4000, expectedVersion = null, label = '', signal,
-    repeat = 1, forensicsDir = null } = opts;
+    repeat = 1, repeatArgs, forensicsDir = null } = opts;
   const command = /[/\\]/.test(cmd) ? path.resolve(cmd) : cmd;
   const target = label || path.basename(cmd);
   const findings = [];
@@ -167,6 +168,7 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
           result.signal !== 'SIGINT' && result.code !== 130 && result.code !== 0) {
         add('CLI_INTERRUPT_FAILED', 'P2-Major', 'FOOLPROOF', 'SIGINT 中断后退出状态异常', `code=${result.code} signal=${result.signal}`, '监听 SIGINT 清理资源并以 130 或默认信号退出');
       }
+      if (name === 'repeat' && result.code !== 0) failed = true;
       if (!failed) passed++;
       return { result, failed };
     }
@@ -175,11 +177,13 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
     for (const name of corpus.pathNames) fs.mkdirSync(path.join(cwd, name));
     if (repeat > 1) {
       const failures = [];
+      const args = repeatArgs ?? (baseArgs.length ? [] : ['--help']);
+      const caseName = args.length === 1 && args[0] === '--help' ? 'help' : 'repeat';
       for (let round = 1; round <= repeat; round++) {
-        const check = await test('help', ['--help']);
+        const check = await test(caseName, args);
         if (!check) break;
         const { code, signal, timedOut, durationMs } = check.result;
-        rounds.push({ round, caseName: 'help', code, signal, timedOut, durationMs });
+        rounds.push({ round, caseName, code, signal, timedOut, durationMs });
         if (check.failed) failures.push('#' + round + ' code=' + code + ' signal=' + signal + ' timeout=' + timedOut);
       }
       if (rounds.length === repeat && failures.length > 0 && failures.length < repeat) {
@@ -187,7 +191,7 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
           ruleId: 'CLI_FLAKY_FAILURE', severity: 'P1-Critical', category: 'BUG', status: 'VERIFIED_FAIL',
           confidence: 'HIGH', os: [hostOs], file: target, title: 'CLI 启动检查间歇性失败',
           evidence: (repeat - failures.length) + '/' + repeat + ' 轮通过 · ' + failures.join(' · '),
-          repro: formatRepro(cmd, [...baseArgs, '--help']),
+          repro: formatRepro(cmd, [...baseArgs, ...args]),
           recommendation: '检查启动依赖、共享状态与资源清理',
         }));
       }

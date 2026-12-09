@@ -42,9 +42,9 @@ function readProjectConfig(rootDir) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('.badtest.json 必须包含一个 JSON 对象');
     }
-    const { testCmd, buildCmd, startCmd, configFiles, entrypoints, timeoutMs } = parsed;
+    const { testCmd, buildCmd, startCmd, lifecycleCmd, configFiles, entrypoints, timeoutMs } = parsed;
     return { ...result, valid: true, data: Object.fromEntries(
-      Object.entries({ testCmd, buildCmd, startCmd, configFiles, entrypoints, timeoutMs })
+      Object.entries({ testCmd, buildCmd, startCmd, lifecycleCmd, configFiles, entrypoints, timeoutMs })
         .filter(([, value]) => value !== undefined)) };
   } catch (error) {
     return { ...result, error: error.message };
