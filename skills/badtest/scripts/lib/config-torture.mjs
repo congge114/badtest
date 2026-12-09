@@ -24,7 +24,7 @@ const recoveryFailure = ['FOOL_CONFIG_RECOVERY_FAILED', 'P1-Critical', 'FOOLPROO
 const corruptedSave = ['FOOL_CONFIG_CORRUPTED_ON_SAVE', 'P0-Blocker', 'BUG', '并发保存后配置缺失、为空或不是有效 JSON'];
 const lostUpdate = ['FOOL_CONFIG_LOST_UPDATE', 'P1-Critical', 'BUG', '并发保存后配置更新丢失'];
 
-function inspectConfig(file) {
+function inspectConfig(file, seed) {
   let info;
   let content;
   let parsed;
@@ -40,9 +40,24 @@ function inspectConfig(file) {
     // A file that disappears, cannot be read, or fails parsing is invalid.
   }
   return {
-    parsed, exists: Boolean(info), validJson, modified: content !== undefined && content !== concurrentSeed,
+    parsed, exists: Boolean(info), validJson, modified: content !== undefined && content !== seed.toString(),
     size: info?.size ?? 0,
   };
+}
+
+function seedConfig(file, baseline) {
+  if (!baseline) return concurrentSeed;
+  if (/\.json$/i.test(file)) {
+    try {
+      const data = JSON.parse(baseline.toString().replace(/^\uFEFF/, ''));
+      if (data && typeof data === 'object' && !Array.isArray(data)) {
+        return JSON.stringify({ ...data, badtest_seed: true, writes: {} });
+      }
+    } catch {
+      // Preserve the baseline bytes if the source is not a JSON object.
+    }
+  }
+  return baseline;
 }
 
 function missingInstanceIds(parsed) {
@@ -62,7 +77,7 @@ function resolveConfig(cwd, file) {
       relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
     throw new Error('configFile 必须指向沙箱内的相对文件路径。');
   }
-  if (process.platform === 'win32' && portable.split('/').some((part) => /:|[. ]$/.test(part) ||
+  if (process.platform === 'win32' && portable.split(path.posix.sep).some((part) => /:|[. ]$/.test(part) ||
       /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) {
     throw new Error('configFile 包含 Windows 保留的路径组件。');
   }
@@ -71,14 +86,23 @@ function resolveConfig(cwd, file) {
 
 export async function tortureConfig(cmd, baseArgs = [], opts = {}) {
   const { configFiles = ['config.json'], mode = 'standard', timeoutMs = 4000,
-    forensicsDir = null, label = '', signal, allowGracefulReject = false, expectWrite = false } = opts;
+    forensicsDir = null, label = '', signal, sourceRoot = null, allowGracefulReject = false, expectWrite = false } = opts;
   const command = /[/\\]/.test(cmd) ? path.resolve(cmd) : cmd;
   const target = label || path.basename(cmd);
-  const result = { target, mode, casesRun: 0, passed: 0, findings: [], forensics: [], configIntegrity: [] };
+  const result = { target, hostOs, mode, casesRun: 0, passed: 0, findings: [], forensics: [], configIntegrity: [] };
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'badtest-cfg-'));
   try {
     const files = [...new Set(configFiles.map((file) => path.relative(root, resolveConfig(root, file))))];
-    async function test(caseName, caseFiles, contents) {
+    const baselines = new Map();
+    const seeds = new Map();
+    for (const file of files) {
+      const source = sourceRoot && path.resolve(sourceRoot, file);
+      const baseline = source && fs.existsSync(source) && fs.statSync(source, { throwIfNoEntry: false })?.isFile()
+        ? fs.readFileSync(source) : null;
+      if (baseline) baselines.set(file, baseline);
+      seeds.set(file, seedConfig(file, baseline));
+    }
+    async function test(caseName, caseFiles, contentsByFile) {
       if (signal?.aborted) return;
       const concurrent = caseName === 'concurrent-save';
       const cwd = fs.mkdtempSync(path.join(root, 'case-'));
@@ -96,7 +120,7 @@ export async function tortureConfig(cmd, baseArgs = [], opts = {}) {
       for (const file of caseFiles) {
         const config = path.join(cwd, file);
         fs.mkdirSync(path.dirname(config), { recursive: true });
-        fs.writeFileSync(config, contents);
+        fs.writeFileSync(config, contentsByFile.get(file));
       }
       let readOnlyFd;
       try {
@@ -128,6 +152,10 @@ export async function tortureConfig(cmd, baseArgs = [], opts = {}) {
               ('PID ' + pid + '，进程快照 ' + (processTree ? '已采集' : '为空'))), subject);
           }
           if (fatalSignals.has(outcome.signal)) add(fatalExit, outcome.signal, subject);
+          else if (outcome.signal && !outcome.timedOut) {
+            add(['CLI_UNEXPECTED_SIGNAL', 'P1-Critical', 'FOOLPROOF', '配置测试进程被意外信号终止'],
+              '意外信号 ' + outcome.signal, subject);
+          }
           const hasRawStack = stackTrace.test(outcome.stderr) || stackTrace.test(outcome.stdout) ||
             stackTrace.test(outcome.forensics?.lastStderr ?? '') || stackTrace.test(outcome.forensics?.lastStdout ?? '');
           if (hasRawStack) add(rawStack, '检测到未捕获异常堆栈', subject);
@@ -136,13 +164,13 @@ export async function tortureConfig(cmd, baseArgs = [], opts = {}) {
           }
           const gracefulReject = allowGracefulReject === true && outcome.stderr.trim().length > 0 && !hasRawStack;
           if (!outcome.timedOut && !outcome.signal && !outcome.spawnError && outcome.code !== 0 &&
-              (concurrent || !gracefulReject)) {
+              (concurrent || caseName === 'baseline-valid' || !gracefulReject)) {
             add(concurrent ? concurrentFailure : recoveryFailure, '退出码 ' + outcome.code, subject);
           }
         }
         if (concurrent && !signal?.aborted) {
           for (const file of caseFiles.filter((item) => /\.json$/i.test(item))) {
-            const { parsed, ...integrity } = inspectConfig(path.join(cwd, file));
+            const { parsed, ...integrity } = inspectConfig(path.join(cwd, file), contentsByFile.get(file));
             result.configIntegrity.push({ file, ...integrity });
             if (!integrity.validJson) {
               add(corruptedSave, '无法读取有效 JSON', file, '加锁后写入临时文件，再通过重命名原子替换配置');
@@ -167,12 +195,14 @@ export async function tortureConfig(cmd, baseArgs = [], opts = {}) {
     }
 
     for (const file of files) {
+      if (baselines.has(file)) await test('baseline-valid', [file], baselines);
       for (const [caseName, contents] of vectors) {
         if (process.platform === 'win32' && caseName === 'readonly-config') continue;
-        await test(caseName, [file], contents);
+        const input = caseName === 'readonly-config' && baselines.has(file) ? seeds.get(file) : contents;
+        await test(caseName, [file], new Map([[file, input]]));
       }
     }
-    if (mode !== 'quick' && files.length) await test('concurrent-save', files, concurrentSeed);
+    if (mode !== 'quick' && files.length) await test('concurrent-save', files, seeds);
     return result;
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

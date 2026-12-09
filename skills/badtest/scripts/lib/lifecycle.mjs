@@ -59,6 +59,9 @@ export async function runLifecycle(cmd, baseArgs = [], opts = {}) {
       }
       if (fatalSignals.has(exitSignal)) {
         add('CLI_CRASH_SIGNAL', 'P0-Blocker', 'BUG', 'CLI 触发致命信号崩溃', '第 ' + round + ' 轮 · ' + exitSignal);
+      } else if (exitSignal && !timedOut) {
+        add('CLI_UNEXPECTED_SIGNAL', 'P1-Critical', 'FOOLPROOF', '生命周期进程被意外信号终止',
+          '第 ' + round + ' 轮 · 意外信号 ' + exitSignal);
       }
     }
     if (!signal?.aborted && failed > 0) {
@@ -74,7 +77,7 @@ export async function runLifecycle(cmd, baseArgs = [], opts = {}) {
       const file = path.join(forensicsDir, 'lifecycle-rounds-' + safeLabel + '.json');
       fs.writeFileSync(file, JSON.stringify(rounds, null, 2) + '\n');
     }
-    return { target, mode, repeat, casesRun: rounds.length, passed: rounds.length - failed, failed, findings, rounds, forensics };
+    return { target, hostOs, mode, repeat, casesRun: rounds.length, passed: rounds.length - failed, failed, findings, rounds, forensics };
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

@@ -36,7 +36,8 @@ export function runCase(cmd, args, {
 }) {
   return new Promise((resolve) => {
     const started = Date.now();
-    const child = spawn(cmd, args, { cwd, env, shell: false, windowsHide: true });
+    const detached = process.platform !== 'win32';
+    const child = spawn(cmd, args, { cwd, env, shell: false, windowsHide: true, detached });
     let stdout = '';
     let stderr = '';
     let lastStdout = '';
@@ -46,6 +47,9 @@ export function runCase(cmd, args, {
     let spawnError;
     let forensics;
     const stop = () => {
+      if (detached && child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* The process group may have already exited. */ }
+      }
       child.kill('SIGKILL');
       child.stdout.destroy();
       child.stderr.destroy();
@@ -99,7 +103,7 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
       title: 'Windows 批处理入口无法直接启动',
       recommendation: '通过 --cmd node 和 --args 指定 Node.js 入口文件',
     }));
-    return { target, mode, casesRun: 0, passed: 0, findings, rounds, forensics, summary: { failed: 0 } };
+    return { target, hostOs, mode, casesRun: 0, passed: 0, findings, rounds, forensics, summary: { failed: 0 } };
   }
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'badtest-fuzz-'));
   let casesRun = 0;
@@ -145,6 +149,10 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
           '超过 ' + timeoutMs + 'ms 未退出 · ' + detail, '检查非 TTY stdin 读取或死循环，确保输入结束即退出');
       }
       if (fatalSignals.has(result.signal)) add('CLI_CRASH_SIGNAL', 'P0-Blocker', 'BUG', 'CLI 触发致命信号崩溃', result.signal, '排查原生扩展或内存/栈溢出问题');
+      if (result.signal && !result.timedOut && !fatalSignals.has(result.signal) &&
+          !(name === 'interrupt' && result.signal === 'SIGINT')) {
+        add('CLI_UNEXPECTED_SIGNAL', 'P1-Critical', 'FOOLPROOF', 'CLI 被意外信号终止', '意外信号 ' + result.signal, '检查信号来源并处理异常退出');
+      }
       if (stackTrace.test(result.stderr) || stackTrace.test(result.stdout)) {
         add('CLI_RAW_STACKTRACE', 'P2-Major', 'UX_ERROR', 'CLI 向用户暴露原始异常堆栈', '检测到未捕获异常堆栈', '在顶层捕获预期错误并输出简洁可执行的中文/英文提示');
       }
@@ -186,11 +194,14 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
         rounds.push({ round, caseName, code, signal, timedOut, durationMs });
         if (check.failed) failures.push('#' + round + ' code=' + code + ' signal=' + signal + ' timeout=' + timedOut);
       }
-      if (rounds.length === repeat && failures.length > 0 && failures.length < repeat) {
+      if (rounds.length === repeat && failures.length > 0) {
+        const allFailed = failures.length === repeat;
         findings.push(makeFinding({
-          ruleId: 'CLI_FLAKY_FAILURE', severity: 'P1-Critical', category: 'BUG', status: 'VERIFIED_FAIL',
-          confidence: 'HIGH', os: [hostOs], file: target, title: 'CLI 启动检查间歇性失败',
-          evidence: (repeat - failures.length) + '/' + repeat + ' 轮通过 · ' + failures.join(' · '),
+          ruleId: allFailed ? 'CLI_REPEAT_FAILED' : 'CLI_FLAKY_FAILURE',
+          severity: 'P1-Critical', category: 'BUG', status: 'VERIFIED_FAIL',
+          confidence: 'HIGH', os: [hostOs], file: target,
+          title: allFailed ? 'CLI 启动检查全部失败' : 'CLI 启动检查间歇性失败',
+          evidence: allFailed ? `0/${repeat} 轮通过` : (repeat - failures.length) + '/' + repeat + ' 轮通过 · ' + failures.join(' · '),
           repro: formatRepro(cmd, [...baseArgs, ...args]),
           recommendation: '检查启动依赖、共享状态与资源清理',
         }));
@@ -224,5 +235,5 @@ export async function fuzzCli(cmd, baseArgs = [], opts = {}) {
     if (process.platform !== 'win32' && readOnly) fs.chmodSync(readOnly, 0o755);
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
-  return { target, mode, casesRun, passed, findings, rounds, forensics, summary: { failed: casesRun - passed } };
+  return { target, hostOs, mode, casesRun, passed, findings, rounds, forensics, summary: { failed: casesRun - passed } };
 }

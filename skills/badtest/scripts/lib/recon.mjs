@@ -35,17 +35,41 @@ function isCaseSensitiveFs() {
 function readProjectConfig(rootDir) {
   const file = path.join(rootDir, '.badtest.json');
   const exists = Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
-  const result = { exists, valid: false, error: null, data: null };
+  const validationErrors = [];
+  const result = { exists, valid: false, error: null, data: null, validationErrors };
   if (!exists) return result;
   try {
     const parsed = JSON.parse(safeReadText(file).text);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('.badtest.json 必须包含一个 JSON 对象');
+      validationErrors.push('.badtest.json 必须包含一个 JSON 对象');
+    } else {
+      const nonEmptyString = value => typeof value === 'string' && value.trim().length > 0 && !value.includes('\0');
+      const relativeFile = value => {
+        if (!nonEmptyString(value) || /^(?:[a-z]:|[\\/])/i.test(value.trim())) return false;
+        const components = value.split(/[\\/]/);
+        return !components.includes('..') && components.some(part => part && part !== '.');
+      };
+      const validators = {
+        configFiles: value => Array.isArray(value) && value.every(relativeFile),
+        entrypoints: value => Array.isArray(value) && value.every(nonEmptyString),
+        timeoutMs: value => Number.isInteger(value) && value >= 1 && value <= 2147483647,
+        expectWrite: value => typeof value === 'boolean',
+        allowGracefulReject: value => typeof value === 'boolean',
+      };
+      const command = value => nonEmptyString(value) ||
+        (Array.isArray(value) && value.length > 0 && value.every(nonEmptyString));
+      for (const key of ['testCmd', 'buildCmd', 'startCmd', 'lifecycleCmd']) validators[key] = command;
+      for (const [key, validate] of Object.entries(validators)) {
+        if (Object.hasOwn(parsed, key) && !validate(parsed[key])) validationErrors.push(key + ' 的值无效');
+      }
+      if (!validationErrors.length) {
+        const data = Object.fromEntries(Object.keys(validators)
+          .filter(key => Object.hasOwn(parsed, key))
+          .map(key => [key, typeof parsed[key] === 'string' ? parsed[key].trim() : parsed[key]]));
+        return { ...result, valid: true, data };
+      }
     }
-    const { testCmd, buildCmd, startCmd, lifecycleCmd, configFiles, entrypoints, timeoutMs } = parsed;
-    return { ...result, valid: true, data: Object.fromEntries(
-      Object.entries({ testCmd, buildCmd, startCmd, lifecycleCmd, configFiles, entrypoints, timeoutMs })
-        .filter(([, value]) => value !== undefined)) };
+    return { ...result, error: validationErrors.join('; ') };
   } catch (error) {
     return { ...result, error: error.message };
   }
@@ -97,6 +121,10 @@ export function runRecon(rootDir, walkResult = walkRepo(rootDir)) {
     if (typeof data.main === 'string') entrypoints.exports.push(toPosix(path.join(file.dirPosix, data.main)));
     for (const [key, command] of Object.entries(data.scripts ?? {})) {
       entrypoints.scripts[file.dirPosix ? file.dirPosix + '/' + key : key] = command;
+    }
+    if (file.dirPosix && Object.hasOwn(data.scripts ?? {}, 'test')) {
+      entrypoints.testCommands.push({ id: 'npm-test:' + file.dirPosix, label: file.dirPosix + ' npm test',
+        cmd: 'npm', args: ['test'], cwd: file.dirPosix, source: file.relPosix });
     }
     if (bins.length) archetypes.add('cli');
     if (data.exports || data.main || data.types) archetypes.add('library-sdk');

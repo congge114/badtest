@@ -62,6 +62,7 @@ node skills/badtest/scripts/badtest.mjs all . --mode standard --format summary
 - `--verify-cmd <cmd>` 指定沙箱验证命令，`--repeat <1..50>` 设置 CLI 启动复测轮数。
 - `--config-file <a,b>` 指定沙箱内的相对配置路径，`--forensics-dir <dir>` 保存超时诊断。未指定诊断目录时使用 `--out`。
 - `--allow-graceful-reject` 允许配置恢复场景以非零退出码拒绝输入，要求 stderr 提供提示且无原始异常堆栈。
+- `--expect-write` 要求并发保存实际更新 JSON 配置。
 - `--container`（本机 CLI 模糊测试需要 `--allow-host-fuzz`）、`--no-exec`（跳过本机模糊测试、配置测试、生命周期测试、pytest 与验证命令）、`--keep-sandbox`、`--timeout <ms>` 控制隔离运行。
 - `--extra <json>` 合并语义发现，`--fail-on p0|p1|none` 设置退出门槛。
 - `--help` / `-h` 查看帮助，`--version` / `-v` 查看版本。

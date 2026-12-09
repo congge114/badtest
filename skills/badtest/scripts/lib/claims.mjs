@@ -10,6 +10,8 @@ const claudePluginKeys = new Set(['name', 'version', 'description', 'author', 'h
 const sourceExts = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.py', '.rs', '.go',
   '.sh', '.bash', '.rb', '.php', '.java', '.cs', '.c', '.cpp']);
 const commandTarget = /(?:^|[;&|]\s*)(?:node|python3?|bash|sh|tsx|ts-node|ruby|deno\s+run|bun(?:\s+run)?)\s+(?:--?[\w-]+\s+)*["']?((?:\.{1,2}\/)?[\w./-]+\.(?:[cm]?[jt]sx?|py|sh|bash|rb))(?=["'\s;&|]|$)/g;
+const cdCommand = /^cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))\s*(?:&&\s*(.*))?$/;
+const fenceMarker = /^\s{0,3}(\x60{3,}|~{3,})\s*(\w*)/;
 const stubError = new RegExp('\\bNot' + 'ImplementedError\\b');
 const stubMessage = new RegExp('\\b' + 'Not ' + 'implemented\\b', 'i');
 const stubMacro = new RegExp('\\b(?:todo|unimplemented)' + '!\\s*\\(');
@@ -55,18 +57,43 @@ function scanStubs(lines, emit, claim) {
   }
 }
 
+function markdownHeadings(text) {
+  const slugs = new Set();
+  let fence = '';
+  for (const line of text.split(/\r\n|\n|\r/)) {
+    const marker = fenceMarker.exec(line);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2]) fence = '';
+      continue;
+    }
+    if (fence) continue;
+    const heading = /^#{1,6}\s+(.+)$/.exec(line)?.[1];
+    if (!heading) continue;
+    const slug = heading.replace(/\s+#+\s*$/, '').trim().toLowerCase()
+      .replace(/[\x60*]|(?<![\p{L}\p{N}])_+|_+(?![\p{L}\p{N}])/gu, '')
+      .replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-');
+    let unique = slug;
+    for (let suffix = 1; slugs.has(unique); suffix++) unique = slug + '-' + suffix;
+    slugs.add(unique);
+  }
+  return slugs;
+}
+
 export function extractClaims(rootDir, recon, walkResult) {
   rootDir = path.resolve(rootDir);
   const claims = [];
   const findings = [];
+  const headingsByFile = new Map();
   for (const file of walkResult.files) {
     if (file.isSymlink) continue;
     const readme = /^readme.*\.md$/i.test(file.name);
     const skill = file.name === 'SKILL.md';
+    const markdown = /\.md$/i.test(file.name);
     const manifest = file.name === 'package.json' || file.name === 'plugin.json';
     const production = sourceExts.has(file.ext) && !isTestOrDocPath(file.relPosix);
-    if (!readme && !skill && !manifest && !production) continue;
-    const input = safeReadText(file.absPath);
+    if (!markdown && !manifest && !production) continue;
+    const input = manifest ? safeReadText(file.absPath, 8 * 1024 * 1024) : safeReadText(file.absPath);
     if ((!input.ok || input.isBinary) && !manifest) continue;
     const lines = input.text.split(/\r\n|\n|\r/);
     const claim = (type, value, line = null) => claims.push({ type, value, file: file.relPosix, line });
@@ -74,8 +101,9 @@ export function extractClaims(rootDir, recon, walkResult) {
       const ignored = parseInlineIgnores(lines[line - 1], lines[line - 2]);
       if (ignored.has(ruleId) || ignored.has('*') ||
           isRuleSuppressed(walkResult.ignoreCfg, ruleId, file.relPosix)) return;
-      findings.push(makeFinding({ ruleId, severity, category: ruleId.startsWith('PLUGIN_') || ruleId === 'MANIFEST_INVALID_JSON' ? 'PACKAGING' :
+      findings.push(makeFinding({ ruleId, severity, category: ruleId.startsWith('PLUGIN_') || ruleId.startsWith('MANIFEST_') ? 'PACKAGING' :
         ruleId === 'CLAIM_UNIMPLEMENTED_STUB' ? 'FEATURE_GAP' : 'BUG',
+      status: ruleId === 'MANIFEST_TOO_LARGE' ? 'CAPABILITY_BLOCKER' : 'STATIC_DEFECT',
       file: file.relPosix, line, evidence, title, rootCause, recommendation,
       isTestOrDoc: isTestOrDocPath(file.relPosix) }));
     };
@@ -84,24 +112,31 @@ export function extractClaims(rootDir, recon, walkResult) {
       emit('CLAIM_MISSING_ENTRY', 'P0-Blocker', line, target,
         '声明的入口文件缺失', '目标路径无法解析', '补齐入口文件或更正路径');
     };
-    const extractCommands = (value, line) => {
+    const extractCommands = (value, line, base) => {
       for (const match of value.matchAll(commandTarget)) {
+        if (base && fs.existsSync(path.resolve(base, match[1]))) continue;
         if (readme && fs.existsSync(path.resolve(rootDir, match[1]))) continue;
-        missingEntry(match[1], line);
+        missingEntry(match[1], line, base);
       }
     };
 
-    if (readme || skill) {
+    if (markdown) {
       let fence = '';
       let shellFence = false;
+      let fenceCwd = rootDir;
+      let fenceCwdUnknown = false;
       for (const [idx, line] of lines.entries()) {
         const lineNo = idx + 1;
-        const marker = /^\s{0,3}(\x60{3,}|~{3,})\s*(\w*)/.exec(line);
+        const marker = fenceMarker.exec(line);
         if (marker) {
           if (!fence) {
             fence = marker[1];
             shellFence = /^(?:bash|sh|shell|zsh|console|terminal|cmd|powershell|ps1)?$/i.test(marker[2]);
-          } else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2]) fence = '';
+          } else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2]) {
+            fence = '';
+            fenceCwd = rootDir;
+            fenceCwdUnknown = false;
+          }
           continue;
         }
         if (readme && (!fence || shellFence)) for (const match of line.matchAll(/(?:^|[^\w-])(--[a-z][\w-]*)/gi)) {
@@ -111,7 +146,16 @@ export function extractClaims(rootDir, recon, walkResult) {
           if (readme && shellFence) {
             const command = line.trim().replace(/^\$\s+/, '');
             if (/^[\w.\/-]+(?:\s|$)/.test(command)) claim('command', command, lineNo);
-            extractCommands(command, lineNo);
+            let remaining = command;
+            let cd;
+            while ((cd = cdCommand.exec(remaining))) {
+              const dir = cd[1] ?? cd[2] ?? cd[3];
+              if (dir.includes('$')) fenceCwdUnknown = true;
+              else fenceCwd = path.resolve(fenceCwd, dir);
+              remaining = cd[4] ?? '';
+            }
+            if (/^cd\s+/.test(remaining) && remaining.split('&&', 1)[0].includes('$')) fenceCwdUnknown = true;
+            if (!fenceCwdUnknown) extractCommands(remaining, lineNo, fenceCwd);
           }
           continue;
         }
@@ -119,19 +163,40 @@ export function extractClaims(rootDir, recon, walkResult) {
         const link = /\[[^\]]*\]\(\s*(?:<([^>]+)>|((?:\\.|[^\s()\\]|\([^()]*\))+))|\[[^\]]+\]:\s*(?:<([^>]+)>|(\S+))/g;
         for (const match of prose.matchAll(link)) {
           const target = match.slice(1).find(Boolean);
-          if (!target || /^(?:[a-z][\w+.-]*:|[#/])/i.test(target)) continue;
+          if (!target || /^(?:[a-z][\w+.-]*:|\/)/i.test(target)) continue;
           let relative = target.split(/[?#]/)[0].replace(/\\([() ])/g, '$1');
           try {
             relative = decodeURIComponent(relative);
           } catch {
             // 保留无效编码以检查原始路径。
           }
-          if (!relative) continue;
-          claim('link', target, lineNo);
-          if (!fs.existsSync(path.resolve(path.dirname(file.absPath), relative))) {
-            const primary = skill || /^readme\.md$/i.test(file.relPosix);
-            emit('CLAIM_BROKEN_LINK', primary ? 'P1-Critical' : 'P2-Major', lineNo, target,
-              'Markdown 相对链接失效', '链接目标不存在', '更正相对路径或补齐目标');
+          if (!relative && !target.startsWith('#')) continue;
+          if (readme || skill) claim('link', target, lineNo);
+          const linked = relative ? path.resolve(path.dirname(file.absPath), relative) : file.absPath;
+          if (!fs.existsSync(linked)) {
+            if (readme || skill) {
+              const primary = skill || /^readme\.md$/i.test(file.relPosix);
+              emit('CLAIM_BROKEN_LINK', primary ? 'P1-Critical' : 'P2-Major', lineNo, target,
+                'Markdown 相对链接失效', '链接目标不存在', '更正相对路径或补齐目标');
+            }
+            continue;
+          }
+          const hash = target.indexOf('#');
+          if (hash < 0 || hash === target.length - 1 || !/\.md$/i.test(linked)) continue;
+          let fragment = target.slice(hash + 1);
+          try {
+            fragment = decodeURIComponent(fragment);
+          } catch {
+            // 检查原始片段。
+          }
+          if (!headingsByFile.has(linked)) {
+            const linkedInput = linked === file.absPath ? input : safeReadText(linked);
+            headingsByFile.set(linked, linkedInput.ok && !linkedInput.truncated && !linkedInput.isBinary ?
+              markdownHeadings(linkedInput.text) : null);
+          }
+          if (headingsByFile.get(linked)?.has(fragment) === false) {
+            emit('CLAIM_BROKEN_ANCHOR', 'P2-Major', lineNo, target,
+              'Markdown 链接锚点不存在', '目标 Markdown 未定义该标题锚点', '更正片段或补齐标题');
           }
         }
       }
@@ -145,7 +210,12 @@ export function extractClaims(rootDir, recon, walkResult) {
     }
     if (manifest) {
       const isClaudeManifest = /(?:^|\/)\.claude-plugin\/plugin\.json$/.test(file.relPosix);
-      const { ok, data, error } = readJsonSafe(file.absPath, { strict: file.name === 'package.json' || isClaudeManifest, input });
+      const { ok, data, error, truncated } = readJsonSafe(file.absPath, { strict: file.name === 'package.json' || isClaudeManifest, input });
+      if (truncated) {
+        emit('MANIFEST_TOO_LARGE', 'P2-Major', null, '清单超过 8 MiB',
+          '清单超过读取上限', '无法读取完整清单', '缩减清单后重新检查');
+        continue;
+      }
       if (!ok) {
         emit('MANIFEST_INVALID_JSON', 'P0-Blocker', null, error,
           '清单 JSON 无效', '无法解析清单', '修复清单 JSON 语法');

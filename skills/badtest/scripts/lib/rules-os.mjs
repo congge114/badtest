@@ -19,7 +19,7 @@ const codeRules = [
   ['WIN_HARDCODED_TMP', 1, /["'\x60]\/(?:tmp|var\/tmp)(?:\/|["'\x60])/, '写死了 Unix 临时目录', '使用 os.tmpdir() 或平台临时目录 API'],
   ['WIN_HARDCODED_PATH_SEP', 2, /(?:\b(?:dir|base|root|cwd|folder|home|prefix|parent|[A-Za-z_$]*(?:[Pp]ath|Dir))\s*\+\s*["'\x60](?:\/|\\{2})["'\x60]|\.split\(\s*["'](?:\/|\\{2})["']\s*\)|\$\{[^}]*(?:dir|Dir|root|Path|path)[^}]*\}(?:\/|\\{2}))/, '用固定分隔符处理路径', '使用 path.join() 或平台路径 API'],
   ['WIN_UNIX_CMD_SPAWN', 1, spawnUnixCmd, '子进程依赖 Unix 命令', '使用跨系统 API 或按平台选择命令'],
-  ['WIN_NODE_SPAWN_CMD', 1, /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*["'](?:npm|npx|pnpm|yarn)(?:\.cmd)?["']/, '直接启动包管理器时未适配 Windows', '按平台解析包管理器入口'],
+  ['WIN_NODE_SPAWN_CMD', 1, /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*["'](?:npm|npx|pnpm|yarn)(\.cmd)?["']/, '直接启动包管理器时未适配 Windows', '按平台解析包管理器入口'],
   ['WIN_ENV_HOME', 2, /\bprocess\.env(?:\.HOME|\[['"]HOME['"]\])|\bos\.(?:getenv|environ\.get)\(\s*['"]HOME['"]|\$HOME\b/, '依赖 HOME 环境变量', '使用 os.homedir() 或等效 API'],
   ['WIN_PATH_DELIMITER', 2, /\b(?:PATH|Path|pathEnv)\b.*\.(?:split|join)\(\s*['"][:;]['"]/, '写死了 PATH 列表分隔符', '使用 path.delimiter 或 os.pathsep'],
   ['WIN_PY_OPEN_ENCODING', 1, /\b(?:io\.)?open\s*\((?![^)]*\bencoding\s*=)(?![^)]*["'][rwaxt+]*b[rwaxt+]*["'])[^)]*\)/, '文本 open() 依赖系统默认编码', '显式传入 encoding="utf-8"', '.py'],
@@ -101,8 +101,8 @@ export function scanOsRules(rootDir, walkResult, recon, opts = {}) {
     const platform = ruleOs(ruleId);
     const os = (osOverride ?? (platform ? [platform] : platforms)).filter(item => targetOs.has(item));
     if (!os.length || ignored.has(ruleId) || ignored.has('*') || isRuleSuppressed(ignoreCfg, ruleId, file)) return;
-    if (ruleId !== 'WIN_PS_ENCODING' && guard?.guarded && platform && (!guard.targets.size ||
-        !guard.targets.has(platform) || (platform === 'windows' && guard.targets.has('windows')))) return;
+    if (ruleId !== 'WIN_PS_ENCODING' && platform && guard?.guarded && guard.reachableOs?.size &&
+        !guard.reachableOs.has(platform)) return;
     const isTestOrDoc = isTestOrDocPath(file);
     const severity = isTestOrDoc ? downgradeForTestDoc(levels[rank]) : levels[rank];
     const category = { windows: 'OS_WIN', macos: 'OS_MAC', linux: 'OS_LINUX' }[platform] ?? 'BUG';
@@ -200,7 +200,10 @@ export function scanOsRules(rootDir, walkResult, recon, opts = {}) {
         if (kind === 'shell' && !shell || kind === 'dash' && !dash ||
             kind?.startsWith('.') && kind !== file.ext ||
             kind === 'fork' && jsExt.test(file.ext)) continue;
-        if (pattern.test(line)) emit(relative, id, severity, title, recommendation, detail);
+        if (!pattern.test(line)) continue;
+        if (id === 'WIN_NODE_SPAWN_CMD' && guard.guarded && guard.reachableOs.has('windows') &&
+            [...line.matchAll(new RegExp(pattern, 'g'))].every(([, extension]) => extension)) continue;
+        emit(relative, id, severity, title, recommendation, detail);
       }
     }
   }

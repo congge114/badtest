@@ -10,7 +10,7 @@ import { extractClaims } from '../skills/badtest/scripts/lib/claims.mjs';
 import { tortureConfig } from '../skills/badtest/scripts/lib/config-torture.mjs';
 import { captureHangForensics } from '../skills/badtest/scripts/lib/forensics.mjs';
 import { isRuleSuppressed, walkRepo } from '../skills/badtest/scripts/lib/fs-walk.mjs';
-import { fuzzCli } from '../skills/badtest/scripts/lib/fuzz-cli.mjs';
+import { fuzzCli, runCase } from '../skills/badtest/scripts/lib/fuzz-cli.mjs';
 import { runLifecycle } from '../skills/badtest/scripts/lib/lifecycle.mjs';
 import { runPreflight } from '../skills/badtest/scripts/lib/preflight.mjs';
 import { runRecon } from '../skills/badtest/scripts/lib/recon.mjs';
@@ -70,7 +70,8 @@ function cliJson(status, ...args) {
 
 temporaryTest('utils parse JSONC, interpret ignore directives, mask strings and detect commands and guards', root => {
   const valid = write(root, 'config.jsonc', '{ // a line comment\n "url": "https://example.test", /* block */ "list": [1,], }');
-  assert.deepEqual(readJsonSafe(valid), { ok: true, data: { url: 'https://example.test', list: [1] }, error: null });
+  assert.deepEqual(readJsonSafe(valid), { ok: true, data: { url: 'https://example.test', list: [1] },
+    error: null, truncated: false });
   const malformed = readJsonSafe(write(root, 'invalid.json', '{"key": }'));
   assert.equal(malformed.ok, false);
   assert.equal(malformed.data, null);
@@ -229,7 +230,56 @@ temporaryTest('CLI fuzz detects intermittent startup failures over four rounds',
     [[1, 'repeat', 0], [2, 'repeat', 1], [3, 'repeat', 0], [4, 'repeat', 1]]);
   const help = await fuzzCli(process.execPath, [script], { mode: 'quick', repeat: 2, repeatArgs: ['--help'] });
   assert.deepEqual(help.rounds.map(({ caseName, code }) => [caseName, code]), [['help', 0], ['help', 1]]);
+  const broken = write(root, 'broken.mjs', 'console.error("Invalid input"); process.exitCode = 1;');
+  const failed = await fuzzCli(process.execPath, [broken], { mode: 'quick', repeat: 2 });
+  const reports = failed.findings.filter(({ ruleId }) => /^CLI_(?:REPEAT|FLAKY)_FAIL/.test(ruleId));
+  assert.deepEqual(reports.map(({ ruleId, severity, category, status, evidence }) =>
+    [ruleId, severity, category, status, evidence]),
+  [['CLI_REPEAT_FAILED', 'P1-Critical', 'BUG', 'VERIFIED_FAIL', '0/2 轮通过']]);
 });
+
+temporaryTest('dynamic checks report unexpected signals and publish their source OS', async root => {
+  const script = write(root, 'signal.mjs', 'process.kill(process.pid, "SIGTERM");');
+  const opts = { mode: 'quick' };
+  const results = await Promise.all([
+    fuzzCli(process.execPath, [script], opts),
+    tortureConfig(process.execPath, [script], opts),
+    runLifecycle(process.execPath, [script], { ...opts, repeat: 2 }),
+  ]);
+  const hostOs = { darwin: 'macos', linux: 'linux' }[process.platform];
+  for (const result of results) {
+    assert.equal(result.hostOs, hostOs);
+    assert.ok(result.casesRun > 0);
+    assert.equal(result.passed, 0);
+    const signalFindings = result.findings.filter(({ ruleId }) => ruleId === 'CLI_UNEXPECTED_SIGNAL');
+    assert.equal(signalFindings.length, result.casesRun);
+    for (const item of signalFindings) {
+      assert.deepEqual([item.severity, item.category, item.status, item.os],
+        ['P1-Critical', 'FOOLPROOF', 'VERIFIED_FAIL', [hostOs]]);
+      assert.match(item.evidence, /意外信号 SIGTERM$/);
+    }
+  }
+}, { skip: isWindows });
+
+temporaryTest('timed-out cases kill descendants in their process group', async root => {
+  const descendant = write(root, 'descendant.cjs', [
+    'const fs = require("node:fs");',
+    'fs.writeFileSync("started", "");',
+    'setTimeout(() => fs.writeFileSync("survived", ""), 1500);',
+  ].join('\n'));
+  const parent = write(root, 'parent.cjs', [
+    'const { spawn } = require("node:child_process");',
+    'spawn(process.execPath, [process.argv[2]], { stdio: "ignore" });',
+    'setInterval(() => {}, 100);',
+  ].join('\n'));
+  const outcome = await runCase(process.execPath, [parent, descendant], {
+    cwd: root, timeoutMs: 1000, captureSample: false,
+  });
+  assert.equal(outcome.timedOut, true);
+  assert.equal(fs.existsSync(path.join(root, 'started')), true);
+  await new Promise(resolve => setTimeout(resolve, 1600));
+  assert.equal(fs.existsSync(path.join(root, 'survived')), false);
+}, { skip: isWindows });
 
 temporaryTest('CLI validates repeat bounds and runs config torture through both entrypoints', root => {
   for (const repeat of ['0', '51', '2.5']) {
@@ -480,6 +530,38 @@ temporaryTest('Linux scan finds CRLF shebangs and macOS commands outside closed 
   assert.deepEqual(findings.filter(item => item.ruleId === 'LINUX_MAC_ONLY_CMD').map(item => item.line), [4]);
 });
 
+temporaryTest('platform reachability honors negation, nested guards and file hints', root => {
+  const check = (lines, file, expected) => {
+    const { guarded, reachableOs } = detectPlatformGuard(lines, lines.length - 1, file);
+    assert.equal(guarded, true);
+    assert.deepEqual(reachableOs, new Set(expected));
+  };
+  check(["if (process.platform !== 'win32') {", "  if (process.platform === 'linux') {", '    work();'],
+    'app.mjs', ['linux']);
+  check(['#[cfg(not(windows))]', 'fn work() {}'], 'app.rs', ['linux', 'macos']);
+  check(['#ifndef _WIN32', '  work();'], 'app.c', ['linux', 'macos']);
+  check(["if sys.platform not in ('win32',):", '  work()'], 'app.py', ['linux', 'macos']);
+  check(['work()'], 'app_windows.go', ['windows']);
+  check(['work()'], 'app_darwin.go', ['macos']);
+  check(['work()'], 'app_linux.go', ['linux']);
+  check(['work()'], 'app.win32.js', ['windows']);
+  check(['work()'], 'app.ps1', ['windows']);
+
+  const condition = 'if (process.platform ';
+  write(root, 'guards.mjs', [
+    condition + '=== "win32") { read("/tmp/x"); }',
+    condition + '!== "win32") { read("/tmp/x"); }',
+    condition + '=== "win32") { spawn("npm.cmd"); }',
+    condition + '=== "win32") { spawn("npm"); }',
+    'spawn("npm.cmd");',
+  ].join('\n'));
+  write(root, 'script.ps1', 'Set-Content file "中文"');
+  const findings = osScan(root);
+  assert.deepEqual(findings.filter(item => item.ruleId === 'WIN_HARDCODED_TMP').map(item => item.line), [1]);
+  assert.deepEqual(findings.filter(item => item.ruleId === 'WIN_NODE_SPAWN_CMD').map(item => item.line), [4, 5]);
+  assert.equal(finding(findings, 'WIN_PS_ENCODING', 'script.ps1').category, 'OS_WIN');
+});
+
 temporaryTest('release rules detect packaging and source defects and redact the fake credential', root => {
   const fake = 'AK' + 'IA' + '1234567890ABCDEF';
   write(root, 'notes.txt', fake + '\n');
@@ -570,7 +652,7 @@ temporaryTest('recon discovers Python and other project test entrypoints', root 
   const config = { testCmd: ['pytest', '-q'], configFiles: ['settings.toml'], entrypoints: ['main.py'], timeoutMs: 4000 };
   write(root, '.badtest.json', config);
   const recon = runRecon(root);
-  assert.deepEqual(recon.projectConfig, { exists: true, valid: true, error: null, data: config });
+  assert.deepEqual(recon.projectConfig, { exists: true, valid: true, error: null, data: config, validationErrors: [] });
   assert.deepEqual(recon.entrypoints.pythonMains, ['main.py']);
   assert.deepEqual(recon.entrypoints.pythonTests, ['pytest.ini', 'tests/test_main.py']);
   assert.deepEqual(recon.entrypoints.pyinstallerSpecs, ['desktop.spec']);
@@ -649,6 +731,34 @@ temporaryTest('sandbox detects bad bin and plugin structure and removes its copy
   assert.equal(result.tempDirCleaned, true);
   assert.equal(fs.existsSync(result.tempDir), false);
 });
+
+temporaryTest('sandbox honors path exclusions and per-file rule suppressions', async root => {
+  write(root, '.badtestignore', 'ignored/\nrule:BUG_SYNTAX_ERROR:muted.mjs\n');
+  write(root, 'ignored/source.mjs', 'export const = ;\n');
+  write(root, 'muted.mjs', 'export const = ;\n');
+  write(root, 'visible.mjs', 'export const = ;\n');
+  const recon = { entrypoints: { bins: ['muted.mjs', 'visible.mjs'] } };
+  const result = await runSandbox(root, recon, { keepSandbox: true });
+  try {
+    assert.equal(fs.existsSync(path.join(result.tempDir, 'repo', 'ignored')), false);
+    assert.equal(fs.existsSync(path.join(result.tempDir, 'repo', 'muted.mjs')), true);
+    assert.deepEqual(result.findings.filter(({ ruleId }) => ruleId === 'BUG_SYNTAX_ERROR').map(({ file }) => file),
+      ['visible.mjs']);
+  } finally {
+    fs.rmSync(result.tempDir, { recursive: true, force: true });
+  }
+});
+
+temporaryTest('sandbox container version and syntax checks are marked nonbehavioral', async root => {
+  const engine = write(root, 'engine', '#!/bin/sh\nexit 0\n');
+  fs.chmodSync(engine, 0o755);
+  write(root, 'bin.mjs', 'export const valid = true;');
+  for (const bins of [[], ['bin.mjs']]) {
+    const recon = { tooling: { containerEngine: engine }, entrypoints: { bins } };
+    const sandbox = await runSandbox(root, recon, { useContainer: true });
+    assert.deepEqual(sandbox.container.checks, [{ image: 'node:22-slim', passed: true, behavioral: false }]);
+  }
+}, { skip: isWindows });
 
 temporaryTest('sandbox checks nested exports and type entries in the package tarball', async root => {
   write(root, 'package.json', {
@@ -762,8 +872,10 @@ test('report requires behavioral evidence and counts failed local pytest as nati
   });
   assert.equal(syntax.coverage.level, 'PARTIAL');
   assert.equal(syntax.verdict, 'GO (WITH WARNINGS)');
-  assert.ok(syntax.coverage.uncoveredEntrypoints.some(({ entry }) => entry === 'runtime-tests'));
-  assert.notEqual(syntax.osMatrix.linux.status, 'VERIFIED_PASS');
+  assert.deepEqual(syntax.coverage.uncoveredEntrypoints, [
+    { entry: 'linux:runtime-tests', reason: '仅执行语法或运行时探测，未运行功能或动态测试' },
+  ]);
+  assert.equal(syntax.osMatrix.linux.status, 'UNVERIFIED_NEEDS_OS');
   const failed = buildReportData({
     recon: {}, targetOs: ['linux'],
     sandbox: { hostOs: 'linux', checks: [{ passed: false }], executedEntrypoints: ['pytest'] },
@@ -771,6 +883,98 @@ test('report requires behavioral evidence and counts failed local pytest as nati
   assert.deepEqual(failed.coverage.nativeTestedOs, ['linux']);
   assert.deepEqual(failed.coverage.staticOrSimulatedOs, []);
   assert.equal(failed.osMatrix.linux.status, 'VERIFIED_FAIL');
+});
+
+test('report excludes zero-case runs and assigns behavioral evidence per platform', () => {
+  const sandbox = {
+    hostOs: 'macos', checks: [{ name: 'node --check', passed: true }],
+    executedEntrypoints: ['node --check bin.mjs'],
+    container: { checks: [{ passed: true, behavioral: false }, { passed: false, behavioral: true }] },
+  };
+  const opts = {
+    recon: {}, targetOs: allPlatforms, sandbox,
+    fuzz: [{ target: 'skipped-fuzz', casesRun: 0 }],
+    configTorture: [{ target: 'skipped-config', casesRun: 0 }],
+    lifecycle: [{ target: 'skipped-lifecycle', casesRun: 0 }, { target: 'app', hostOs: 'windows', casesRun: 1, passed: 0 }],
+  };
+  const report = buildReportData(opts);
+  assert.deepEqual(report.coverage.executedEntrypoints, ['node --check bin.mjs', 'lifecycle:app']);
+  assert.equal(report.coverage.level, 'PARTIAL');
+  assert.equal(report.osMatrix.macos.testedLocally, true);
+  assert.equal(report.osMatrix.macos.status, 'UNVERIFIED_NEEDS_OS');
+  assert.equal(report.osMatrix.windows.testedLocally, true);
+  assert.equal(report.osMatrix.windows.status, 'VERIFIED_FAIL');
+  assert.equal(report.osMatrix.linux.testedInContainer, false);
+  assert.equal(report.osMatrix.linux.status, 'UNVERIFIED_NEEDS_OS');
+  const covered = buildReportData({
+    ...opts, testedInCi: ['macos'],
+    sandbox: { ...sandbox, container: { checks: [{ passed: true, behavioral: true }] } },
+  });
+  assert.equal(covered.osMatrix.macos.testedInCi, true);
+  assert.equal(covered.osMatrix.macos.status, 'VERIFIED_PASS');
+  assert.equal(covered.osMatrix.linux.testedInContainer, true);
+  assert.equal(covered.osMatrix.linux.status, 'VERIFIED_PASS');
+  assert.equal(covered.coverage.level, 'FULL');
+});
+
+temporaryTest('report gate distinguishes risky P0 findings from verified or high confidence blockers', root => {
+  const base = { ruleId: 'SAMPLE', file: 'bin.mjs', status: 'STATIC_DEFECT', severity: 'P0' };
+  for (const [confidence, status, verdict, blocked] of [
+    ['LOW', 'STATIC_DEFECT', 'CONDITIONAL GO (RISKY)', false],
+    ['MEDIUM', 'STATIC_DEFECT', 'CONDITIONAL GO (RISKY)', false],
+    ['HIGH', 'STATIC_DEFECT', 'NO-GO (BLOCKED)', true],
+    ['LOW', 'VERIFIED_FAIL', 'NO-GO (BLOCKED)', true],
+  ]) {
+    const input = write(root, 'input.json', { recon: {}, findings: [{ ...base, confidence, status }] });
+    const report = cliJson(2, 'report', root, '--input', input, '--format', 'json', '--fail-on', 'p0');
+    assert.equal(report.counts.P0, 1);
+    assert.equal(report.verdict, verdict);
+    assert.equal(report.gateBlocked, blocked);
+  }
+});
+
+temporaryTest('report input preserves target scope, source OS, dynamic data and CI evidence', root => {
+  const preflight = { ok: true, checks: [], findings: [] };
+  const fuzz = [{ target: 'cli', hostOs: 'windows', casesRun: 1, passed: 1 }];
+  const configTorture = [{ target: 'config', hostOs: 'windows', casesRun: 1, passed: 1 }];
+  const lifecycle = [{ target: 'app', hostOs: 'windows', casesRun: 1, passed: 1 }];
+  const input = {
+    recon: { host: { platform: 'linux' } }, targetOs: ['windows', 'macos'], preflight, fuzz, configTorture, lifecycle,
+    osMatrix: { macos: { testedInCi: true } },
+  };
+  const file = write(root, 'report.json', input);
+  const args = ['report', root, '--input', file, '--format', 'json'];
+  const report = cliJson(0, ...args);
+  assert.deepEqual(report.targetOs, input.targetOs);
+  assert.deepEqual(Object.keys(report.osMatrix), input.targetOs);
+  assert.deepEqual([report.preflight, report.fuzz, report.configTorture, report.lifecycle],
+    [preflight, fuzz, configTorture, lifecycle]);
+  assert.deepEqual(report.coverage.executedEntrypoints, ['fuzz:cli', 'config-torture:config', 'lifecycle:app']);
+  assert.equal(report.osMatrix.windows.testedLocally, true);
+  assert.equal(report.osMatrix.macos.testedLocally, false);
+  assert.equal(report.osMatrix.macos.testedInCi, true);
+  assert.equal(report.coverage.level, 'FULL');
+  write(root, 'report.json', { ...input, testedInCi: ['linux'] });
+  const override = cliJson(0, ...args, '--os', 'linux,macos');
+  assert.deepEqual(override.targetOs, ['linux', 'macos']);
+  assert.equal(override.osMatrix.linux.testedLocally, false);
+  assert.equal(override.osMatrix.linux.testedInCi, true);
+  assert.equal(override.osMatrix.macos.testedInCi, false);
+});
+
+test('finding dedup uses full evidence and reproduction strings', () => {
+  const prefix = 'shared text '.repeat(10);
+  const item = { ruleId: 'EXAMPLE', file: 'bin.mjs', line: 1, evidence: prefix + 'a', repro: prefix + 'a' };
+  const findings = deduplicateFindings([
+    { ...item, os: ['linux'] }, { ...item, os: ['macos'] },
+    { ...item, evidence: prefix + 'b', os: ['linux'] },
+    { ...item, repro: prefix + 'b', os: ['windows'] },
+  ]);
+  assert.deepEqual(findings.map(({ evidence, repro, os }) => [evidence, repro, os]), [
+    [prefix + 'a', prefix + 'a', ['linux', 'macos']],
+    [prefix + 'b', prefix + 'a', ['linux']],
+    [prefix + 'a', prefix + 'b', ['windows']],
+  ]);
 });
 
 temporaryTest('CLI rejects invalid flags and directories with concise stderr', root => {
@@ -863,6 +1067,179 @@ temporaryTest('POSIX installer copies only whitelisted bundle items', root => {
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(fs.readdirSync(target).sort(), ['install.sh', 'package.json', 'plugin.json']);
 }, { skip: isWindows });
+
+temporaryTest('CLI resolves project-relative files in all runner arguments', root => {
+  write(root, 'fixtures/input.txt', 'payload');
+  write(root, 'scripts/runner.cjs', [
+    'const fs = require("node:fs");',
+    'if (fs.readFileSync(process.argv[2], "utf8") !== "payload") process.exit(1);',
+    'fs.writeFileSync(process.argv[2] + ".visited", "resolved");',
+    'const arg = process.argv[3];',
+    'if (arg === "--help") console.log("runner help");',
+    'if (arg === "--version") console.log("0.3.0");',
+    'if (arg === "--badtest-nonexistent-flag-xyz") { console.error("Unknown option"); process.exit(2); }',
+  ].join('\n'));
+  const args = ['--cmd', process.execPath, '--args', 'scripts/runner.cjs,fixtures/input.txt'];
+  const fuzz = cliJson(0, 'fuzz', root, '--mode', 'quick', ...args);
+  assert.ok(fuzz.casesRun > 0);
+  const visited = path.join(root, 'fixtures/input.txt.visited');
+  assert.ok(fs.existsSync(visited), JSON.stringify(fuzz.findings));
+  assert.equal(fs.readFileSync(visited, 'utf8'), 'resolved');
+  assert.equal(cliJson(0, 'lifecycle', root, '--repeat', '1', ...args).passed, 1);
+  const direct = cliJson(0, 'config-torture', root, '--mode', 'quick', ...args);
+  assert.ok(direct.casesRun > 0);
+  assert.equal(direct.passed, direct.casesRun);
+  if (!isWindows) {
+    const runner = write(root, 'scripts/run', '#!/bin/sh\nexec "$1" "$2" "$3"\n');
+    fs.chmodSync(runner, 0o755);
+    const commandArgs = [process.execPath, 'scripts/runner.cjs', 'fixtures/input.txt'].join(',');
+    assert.equal(cliJson(0, 'lifecycle', root, '--repeat', '1', '--cmd', 'scripts/run', '--args', commandArgs).passed, 1);
+  }
+});
+
+temporaryTest('project config reports schema errors for every invalid declared field', root => {
+  const fields = {
+    testCmd: ' ', buildCmd: [], startCmd: ['node', 1], lifecycleCmd: ['node', ' '],
+    configFiles: ['ok.json', null, 1, '/absolute.json', 'C:\\absolute.json', 'config/../settings.json'],
+    timeoutMs: 2147483648, expectWrite: 'true', allowGracefulReject: 1,
+  };
+  write(root, '.badtest.json', fields);
+  const recon = runRecon(root);
+  assert.equal(recon.projectConfig.valid, false);
+  assert.equal(recon.projectConfig.validationErrors.length, Object.keys(fields).length);
+  const invalid = finding(runPreflight(root, recon).findings, 'CONFIG_INVALID_SCHEMA', '.badtest.json');
+  assert.deepEqual([invalid.severity, invalid.category, invalid.status], ['P1-Critical', 'PACKAGING', 'STATIC_DEFECT']);
+  for (const key of Object.keys(fields)) assert.ok(invalid.evidence.includes(key));
+  for (const value of [null, 123, '/absolute.json', 'C:\\absolute.json', 'config/../settings.json', ' ']) {
+    write(root, '.badtest.json', { configFiles: [value] });
+    assert.equal(runRecon(root).projectConfig.valid, false);
+  }
+  write(root, '.badtest.json', { testCmd: ' node --version ', timeoutMs: 2147483647, expectWrite: false });
+  assert.equal(runRecon(root).projectConfig.data.testCmd, 'node --version');
+});
+
+temporaryTest('preflight checks relative verify command paths against the project', root => {
+  write(root, 'scripts/verify', '');
+  for (const [command, passed] of [['./missing', false], ['./scripts', false], ['./scripts/verify', true]]) {
+    const result = runPreflight(root, {}, { verifyCmd: [command] });
+    assert.equal(result.checks.find(check => check.name === 'verify command').passed, passed);
+    assert.equal(result.ok, passed);
+  }
+});
+
+temporaryTest('all reports missing config runners and uses explicit or configured write expectations', root => {
+  write(root, '.badtest.json', { configFiles: ['settings.json'], startCmd: ['./missing'] });
+  const skipped = cliJson(0, 'all', root, '--format', 'json');
+  assert.deepEqual(skipped.configTorture, []);
+  assert.ok(skipped.coverage.uncoveredEntrypoints.some(({ entry, reason }) =>
+    entry === 'config-torture' && reason === '已声明 configFiles 但缺少 startCmd / --cmd 或可执行 bin'));
+  write(root, 'config/actual.json', { port: 8080, nested: { key: 'kept' } });
+  write(root, 'runner.mjs', [
+    'import fs from "node:fs";',
+    'const file = "config/actual.json";',
+    'let data;',
+    'try { data = JSON.parse(fs.readFileSync(file)); } catch { process.exit(0); }',
+    'if (data.port === "not-a-number" || Array.isArray(data)) process.exit(0);',
+    'if (data.port !== 8080 || data.nested?.key !== "kept") process.exit(3);',
+    'if (process.env.BADTEST_INSTANCE_ID && (!data.badtest_seed || !data.writes)) process.exit(4);',
+  ].join('\n'));
+  const args = ['--cmd', process.execPath, '--args', 'runner.mjs', '--config-file', 'config/actual.json'];
+  const baseline = cliJson(0, 'all', root, '--format', 'json', ...args).configTorture[0];
+  assert.equal(baseline.casesRun, isWindows ? 7 : 8);
+  assert.equal(baseline.passed, baseline.casesRun);
+  assert.equal(baseline.configIntegrity[0].modified, false);
+  const direct = cliJson(0, 'config-torture', root, ...args, '--expect-write');
+  assert.match(finding(direct.findings, 'FOOL_CONFIG_LOST_UPDATE').evidence, /配置内容与初始值相同/);
+  assert.equal(direct.passed, direct.casesRun - 1);
+  const explicit = cliJson(0, 'all', root, '--format', 'json', ...args, '--expect-write');
+  finding(explicit.findings, 'FOOL_CONFIG_LOST_UPDATE');
+  write(root, '.badtest.json', {
+    startCmd: [process.execPath, 'runner.mjs'], configFiles: ['config/actual.json'], expectWrite: true,
+  });
+  finding(cliJson(0, 'all', root, '--format', 'json').findings, 'FOOL_CONFIG_LOST_UPDATE');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'config/actual.json'), 'utf8')),
+    { port: 8080, nested: { key: 'kept' } });
+});
+
+temporaryTest('sandbox defaults shebang-free .bash syntax checks to bash', async root => {
+  write(root, 'broken.bash', 'if true; then\n');
+  const sandbox = await runSandbox(root, {}, { noExec: true });
+  assert.deepEqual(sandbox.checks.find(check => check.file === 'broken.bash'),
+    { name: 'bash -n', file: 'broken.bash', passed: false });
+  finding(sandbox.findings, 'BUG_SHELL_SYNTAX', 'broken.bash');
+}, { skip: isWindows || !commandExists('bash') });
+
+temporaryTest('sandbox checks Python syntax across chunks and reports the file cap', async root => {
+  for (let index = 0; index < 1001; index++) {
+    write(root, 'code-' + String(index).padStart(4, '0') + '.py', index === 101 ? 'def invalid(:\n' : 'value = 1\n');
+  }
+  const pythonBin = commandExists('python3') ? 'python3' : 'python';
+  const sandbox = await runSandbox(root, { languages: ['Python'], tooling: { pythonBin } }, { noExec: true });
+  const { reason, ...check } = sandbox.checks.find(point => point.name === 'py_compile');
+  assert.deepEqual(check, { name: 'py_compile', passed: false, checked: 1000, total: 1001, truncated: true });
+  assert.ok(reason);
+  finding(sandbox.findings, 'BUG_PYTHON_SYNTAX', 'code-0101.py');
+  assert.ok(sandbox.skippedEntrypoints.some(({ entry, reason: detail }) =>
+    entry === 'py_compile' && detail.includes('1000/1001')));
+}, { skip: !commandExists('python3') && !commandExists('python') });
+
+temporaryTest('workspace npm tests are listed separately and reported as skipped', async root => {
+  write(root, 'package.json', { private: true, workspaces: ['packages/*'], scripts: { test: 'node --version' } });
+  write(root, 'packages/tool/package.json', { name: 'tool', scripts: { test: 'node --version' } });
+  const recon = runRecon(root);
+  assert.deepEqual(recon.entrypoints.testCommands.find(({ cwd }) => cwd), {
+    id: 'npm-test:packages/tool', label: 'packages/tool npm test', cmd: 'npm', args: ['test'],
+    cwd: 'packages/tool', source: 'packages/tool/package.json',
+  });
+  const result = await runSandbox(root, recon, { verifyCmd: [process.execPath, '--version'] });
+  assert.ok(result.executedEntrypoints.includes('verifyCmd'));
+  assert.ok(result.skippedEntrypoints.some(({ entry, reason }) =>
+    entry === 'packages/tool npm test' && reason === '未在沙盒自动运行工作区子包测试'));
+});
+
+test('CI runs pytest for discovered Python tests or an available pytest tool', () => {
+  for (const recon of [{ entrypoints: { pythonTests: ['tests/test_main.py'] } }, { tooling: { hasPytest: true } }]) {
+    const yaml = generateCiMatrixYaml({ ...recon, languages: ['Python'], manifests: ['requirements.txt', 'requirements-dev.txt'] });
+    assert.match(yaml, /pip install -r requirements\.txt/);
+    assert.match(yaml, /pip install -r requirements-dev\.txt/);
+    assert.match(yaml, /pip install pytest/);
+    assert.match(yaml, /pytest -q/);
+    assert.doesNotMatch(yaml, /unittest discover/);
+  }
+  assert.doesNotMatch(generateCiMatrixYaml({ languages: ['JavaScript'], tooling: { hasPytest: true } }), /setup-python|pytest/);
+});
+
+temporaryTest('claims tracks README shell cwd and validates Markdown anchors outside fences', root => {
+  write(root, 'sub/run.mjs', '');
+  write(root, 'root.mjs', '');
+  write(root, 'docs/guide.md', '## *Café* `code_name`\n## *Café* `code_name`\n~~~md\n## Hidden\n~~~\n');
+  write(root, 'README.md', [
+    '# Main page', '[Present](#main-page)', '[Missing](#missing)',
+    '[First](docs/guide.md#caf%C3%A9-code_name)', '[Duplicate](docs/guide.md#caf%C3%A9-code_name-1)',
+    '[Fenced](docs/guide.md#hidden)',
+    '```sh', 'cd sub', 'node run.mjs', 'node root.mjs', '```',
+    '```sh', 'cd sub && node run.mjs', 'cd "$DIR"', 'node unknown.mjs', '```',
+    '```sh', 'node run.mjs', '```',
+  ].join('\n'));
+  const { findings } = extractClaims(root, {}, walkRepo(root));
+  assert.deepEqual(findings.filter(({ ruleId }) => ruleId === 'CLAIM_MISSING_ENTRY').map(({ evidence }) => evidence),
+    ['run.mjs']);
+  const anchors = findings.filter(({ ruleId }) => ruleId === 'CLAIM_BROKEN_ANCHOR');
+  assert.deepEqual(anchors.map(({ evidence, severity, category, status }) => [evidence, severity, category, status]),
+    ['#missing', 'docs/guide.md#hidden'].map(evidence => [evidence, 'P2-Major', 'BUG', 'STATIC_DEFECT']));
+});
+
+temporaryTest('claims parses manifests beyond one MiB and reports truncation separately', root => {
+  const manifest = write(root, 'package.json', { name: 'large', description: 'x'.repeat(1024 * 1024) });
+  assert.equal(readJsonSafe(manifest).ok, true);
+  assert.equal(readJsonSafe(manifest, 1024).truncated, true);
+  assert.deepEqual(extractClaims(root, {}, walkRepo(root)).findings, []);
+  write(root, 'package.json', { name: 'too-large', description: 'x'.repeat(8 * 1024 * 1024) });
+  const { findings } = extractClaims(root, {}, walkRepo(root));
+  assert.equal(findings.length, 1);
+  const large = finding(findings, 'MANIFEST_TOO_LARGE', 'package.json');
+  assert.deepEqual([large.severity, large.category, large.status], ['P2-Major', 'PACKAGING', 'CAPABILITY_BLOCKER']);
+});
 
 test('dogfood reports no P0 or P1 findings and no findings outside tests', () => {
   const report = cliJson(0, 'all', '.', '--mode', 'standard', '--format', 'json');

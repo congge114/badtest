@@ -49,9 +49,12 @@ export function runPreflight(rootDir, recon, opts = {}) {
 
   check('node', true, Number(process.versions.node.split('.')[0]) >= 18, process.version);
   if (recon.projectConfig?.exists) {
-    const { valid, error } = recon.projectConfig;
+    const { valid, error, validationErrors } = recon.projectConfig;
     check('project config', true, valid, error ?? '.badtest.json');
-    if (!valid) add('CONFIG_INVALID_JSON', 'P1-Critical', 'PACKAGING', '项目配置 JSON 无效',
+    if (!valid && validationErrors?.length) {
+      add('CONFIG_INVALID_SCHEMA', 'P1-Critical', 'PACKAGING', '项目配置字段无效',
+        validationErrors.join('; '), '修复 .badtest.json 中列出的字段', '.badtest.json', 'STATIC_DEFECT');
+    } else if (!valid) add('CONFIG_INVALID_JSON', 'P1-Critical', 'PACKAGING', '项目配置 JSON 无效',
       error, '修复 .badtest.json 的 JSON 格式', '.badtest.json', 'STATIC_DEFECT');
   }
 
@@ -76,8 +79,16 @@ export function runPreflight(rootDir, recon, opts = {}) {
   const verifyCmd = opts.verifyCmd ?? recon.projectConfig?.data?.testCmd;
   if (verifyCmd != null) {
     const [binary] = parseVerifyCommand(verifyCmd);
-    const passed = Boolean(binary && (isRelativeCommand(binary) || commandExists(binary) ||
-      (path.isAbsolute(binary) && fs.statSync(path.resolve(rootDir, binary), { throwIfNoEntry: false })?.isFile())));
+    let passed = false;
+    if (binary) {
+      try {
+        passed = isRelativeCommand(binary) || path.isAbsolute(binary)
+          ? Boolean(fs.statSync(path.resolve(rootDir, binary), { throwIfNoEntry: false })?.isFile())
+          : commandExists(binary);
+      } catch {
+        // A path that cannot be inspected is unavailable to the verifier.
+      }
+    }
     check('verify command', true, passed, binary || '验证命令格式无效');
     if (!passed) add('PREFLIGHT_MISSING_TOOL', 'P2-Major', 'FOOLPROOF', '验证命令不可用',
       binary || '未解析到可执行命令', '安装命令所需工具或修正验证命令');

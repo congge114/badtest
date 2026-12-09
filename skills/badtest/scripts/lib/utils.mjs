@@ -36,17 +36,25 @@ export function safeReadText(absPath, maxBytes = 1048576) {
   return result;
 }
 
-export function readJsonSafe(absPath, { strict = false, input = safeReadText(absPath) } = {}) {
+export function readJsonSafe(absPath, maxBytes = 8 * 1024 * 1024) {
+  const { strict = false, input = safeReadText(absPath, typeof maxBytes === 'number' ? maxBytes : 8 * 1024 * 1024) } =
+    typeof maxBytes === 'number' ? {} : maxBytes;
+  const truncated = Boolean(input.truncated);
   try {
-    if (!input.ok || input.isBinary || input.truncated) throw new Error('无法读取完整 JSON 文件');
-    if (strict) return { ok: true, data: JSON.parse(input.hasBom ? '\uFEFF' + input.text : input.text), error: null };
+    if (!input.ok || input.isBinary || truncated) throw new Error('无法读取完整 JSON 文件');
+    try {
+      const data = JSON.parse(strict && input.hasBom ? '\uFEFF' + input.text : input.text);
+      return { ok: true, data, error: null, truncated };
+    } catch (error) {
+      if (strict) throw error;
+    }
     const withoutComments = input.text.replace(/"(?:\\[\s\S]|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
       token => token.startsWith('"') ? token : token.replace(/[^\r\n]/g, ' '));
     const json = withoutComments.replace(/"(?:\\[\s\S]|[^"\\])*"|,(?=\s*[}\]])/g,
       token => token === ',' ? '' : token);
-    return { ok: true, data: JSON.parse(json), error: null };
+    return { ok: true, data: JSON.parse(json), error: null, truncated };
   } catch (error) {
-    return { ok: false, data: null, error: error.message };
+    return { ok: false, data: null, error: error.message, truncated };
   }
 }
 
@@ -110,19 +118,28 @@ export function clampLine(line, max = Number.MAX_SAFE_INTEGER) {
 
 export function detectPlatformGuard(lines, lineIdx, relPosix) {
   const targets = new Set();
-  const addTargets = value => {
-    if (/win32|windows|_win32|\bnt\b|mingw|msys|\.ps1\b/i.test(value)) targets.add('windows');
-    if (/darwin|macos|__apple__|\bmac\b/i.test(value)) targets.add('macos');
-    if (/linux/i.test(value)) targets.add('linux');
+  const reachableOs = new Set(['macos', 'windows', 'linux']);
+  const applyGuard = (value, negated = false) => {
+    const specified = new Set();
+    if (/win32|windows|_win32|\bnt\b|mingw|msys|\.ps1\b/i.test(value)) specified.add('windows');
+    if (/darwin|macos|__apple__|\bmac\b/i.test(value)) specified.add('macos');
+    if (/linux/i.test(value)) specified.add('linux');
     if (/\bunix\b|\bposix\b/i.test(value)) {
-      targets.add('macos');
-      targets.add('linux');
+      specified.add('macos');
+      specified.add('linux');
+    }
+    for (const os of specified) targets.add(os);
+    if (specified.size) {
+      for (const os of reachableOs) {
+        if (specified.has(os) === negated) reachableOs.delete(os);
+      }
     }
   };
   const hint = /_(?:windows|darwin|linux)\.|\.win32\.|\.ps1$/i.exec(relPosix);
-  if (hint) addTargets(hint[0]);
+  if (hint) applyGuard(hint[0]);
   let guarded = Boolean(hint);
   const guard = /process\.platform\b|\bos\.platform\s*\(|sys\.platform\b|platform\.system\s*\(|\bos\.name\b|#\[cfg\s*\(|runtime\.GOOS\b|\/\/go:build\b|\buname\b|\bOSTYPE\b|^\s*#\s*if(?:n?def)?\b.*(?:_WIN32|__APPLE__|__linux__)/;
+  const negation = /!==?|not\s+in\b|!\s*(?:process\.platform|os\.platform|sys\.platform|runtime\.GOOS)|(?<!\w)!\s*\[|#\s*ifndef\b|#\[cfg\s*\(\s*not\s*\(/;
   const python = /\.pyw?$/i.test(relPosix);
   const shell = /\.(?:sh|bash|zsh)$/i.test(relPosix) || /^#!.*\b(?:sh|bash|zsh)\b/.test(lines[0] ?? '');
   const indent = value => value.match(/^\s*/)[0].replace(/\t/g, '        ').length;
@@ -134,7 +151,9 @@ export function detectPlatformGuard(lines, lineIdx, relPosix) {
   for (let i = lineIdx; i >= Math.max(0, lineIdx - 25); i--) {
     const line = lines[i] ?? '';
     if (/^\s*(?:\/\/(?!go:build)|\/\*|\*|#(?!\[cfg|\s*if(?:n?def)?\b|\s*endif\b))/.test(line)) continue;
-    const matchesGuard = guard.test(line);
+    const guardText = python ? line.replace(/:\s+.*$/, '') :
+      shell ? line.replace(/;\s*then\b.*$/, '') : line.replace(/\{.*$/, '');
+    const matchesGuard = guard.test(guardText);
     const sameLine = i === lineIdx;
     const code = line.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|\/\*.*?\*\/|\/\/.*$/g, '');
     let enclosing = false;
@@ -166,9 +185,9 @@ export function detectPlatformGuard(lines, lineIdx, relPosix) {
     }
     if (!matchesGuard || (!sameLine && !enclosing)) continue;
     guarded = true;
-    addTargets(line);
+    applyGuard(guardText, negation.test(guardText));
   }
-  return { guarded, targets };
+  return { guarded, targets, reachableOs };
 }
 
 export function maskSecret(str) {

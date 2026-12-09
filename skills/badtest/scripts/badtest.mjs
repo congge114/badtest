@@ -13,6 +13,7 @@ import { buildReportData, deduplicateFindings, normalizeSeverity, renderMarkdown
 import { scanOsRules } from './lib/rules-os.mjs';
 import { scanReleaseRules } from './lib/rules-release.mjs';
 import { runSandbox } from './lib/sandbox.mjs';
+import { commandExists } from './lib/utils.mjs';
 
 const commands = ['recon', 'preflight', 'claims', 'scan', 'fuzz', 'config-torture', 'lifecycle', 'sandbox', 'report', 'all'];
 const systems = ['macos', 'windows', 'linux'];
@@ -23,6 +24,7 @@ const booleanFlags = new Map([
   ['--container', 'container'], ['--keep-sandbox', 'keepSandbox'],
   ['--no-exec', 'noExec'], ['--allow-host-fuzz', 'allowHostFuzz'],
   ['--allow-graceful-reject', 'allow-graceful-reject'],
+  ['--expect-write', 'expect-write'],
 ]);
 
 const help = `用法  badtest <子命令> [目录] [选项]
@@ -49,6 +51,7 @@ const help = `用法  badtest <子命令> [目录] [选项]
   --config-file <路径>  逗号分隔的沙箱内相对配置路径
   --repeat <1..50>     重复运行启动命令（lifecycle 默认 5 轮）
   --allow-graceful-reject  配置恢复时允许带错误提示的非零退出
+  --expect-write       要求并发保存实际更新配置
   --forensics-dir <目录>  保存超时进程的诊断
   --input <JSON 文件>  --extra <发现列表 JSON 文件>
   --container  --keep-sandbox  --timeout <毫秒>
@@ -88,7 +91,8 @@ function parseArgs(args) {
   }
   if (positional.length > 2) throw new Error('只能指定一个目录，请查看 --help。');
   const { mode = 'standard', format = ['all', 'report'].includes(command) ? 'both' : 'json' } = flags;
-  const targetOs = flags.os ? [...new Set(flags.os.split(','))] : systems;
+  const hasExplicitOs = Boolean(flags.os);
+  const targetOs = hasExplicitOs ? [...new Set(flags.os.split(','))] : systems;
   const failOn = flags['fail-on'] ?? 'none';
   const timeoutMs = flags.timeout === undefined ? undefined : Number(flags.timeout);
   const repeat = flags.repeat === undefined ? undefined : Number(flags.repeat);
@@ -107,30 +111,35 @@ function parseArgs(args) {
   }
   if (flags.args && !flags.cmd) throw new Error('--args 需要同时指定 --cmd。');
   if (!directory) throw new Error('目录不能为空。');
-  return { ...flags, command, directory, mode, format, targetOs, failOn, timeoutMs, repeat };
+  return { ...flags, command, directory, mode, format, targetOs, hasExplicitOs, failOn, timeoutMs, repeat };
+}
+
+function resolveCommandAndArgs(rootDir, cmd, rawArgs) {
+  const resolveFile = (value) => {
+    if (!value || value.startsWith('-') || path.isAbsolute(value)) return value;
+    const candidate = path.resolve(rootDir, value);
+    const relative = path.relative(rootDir, candidate);
+    if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return value;
+    return fs.existsSync(candidate) && fs.statSync(candidate, { throwIfNoEntry: false })?.isFile() ? candidate : value;
+  };
+  return { cmd: resolveFile(cmd), args: rawArgs.map(resolveFile) };
 }
 
 function resolveEntrypoint(rootDir, options, configuredCommand) {
   const [cmd, ...args] = options.cmd ? [options.cmd, ...(options.args?.split(',') ?? [])] :
     parseVerifyCommand(configuredCommand);
-  if (cmd) {
-    const command = isRelativeCommand(cmd) ? path.resolve(rootDir, cmd) : cmd;
-    const script = args[0];
-    if (script && !path.isAbsolute(script) && !script.startsWith('-') && /\.(?:[cm]?js|py|ps1|sh)$/i.test(script)) {
-      const candidate = path.resolve(rootDir, script);
-      if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) args[0] = candidate;
-    }
-    return { cmd: command, args };
-  }
-  return null;
+  return cmd ? resolveCommandAndArgs(rootDir, cmd, args) : null;
 }
 
 function configEntrypoint(rootDir, recon, options) {
-  const entry = resolveEntrypoint(rootDir, options, recon.projectConfig?.data?.startCmd);
-  if (entry) return entry;
+  for (const entry of [resolveEntrypoint(rootDir, options), resolveEntrypoint(rootDir, {}, recon.projectConfig?.data?.startCmd)]) {
+    if (entry && (path.isAbsolute(entry.cmd)
+      ? fs.statSync(entry.cmd, { throwIfNoEntry: false })?.isFile()
+      : !isRelativeCommand(entry.cmd) && commandExists(entry.cmd))) return entry;
+  }
   const bin = recon.entrypoints?.bins?.find((file) =>
     /\.[cm]?js$/i.test(file) && fs.statSync(path.resolve(rootDir, file), { throwIfNoEntry: false })?.isFile());
-  return bin ? { cmd: process.execPath, args: [path.resolve(rootDir, bin)], label: bin } : null;
+  return bin ? { ...resolveCommandAndArgs(rootDir, process.execPath, [bin]), label: bin } : null;
 }
 
 function readInput(file, option) {
@@ -181,7 +190,7 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
 async function main(args) {
   const options = parseArgs(args);
   if (options.version) {
-    let version = '0.2.1';
+    let version = '0.3.0';
     for (const rel of ['../../../package.json', '../package.json']) {
       const candidate = fileURLToPath(new URL(rel, import.meta.url));
       if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) {
@@ -196,7 +205,7 @@ async function main(args) {
     console.log(help);
     return;
   }
-  const { command, directory, mode, targetOs, timeoutMs, failOn } = options;
+  const { command, directory, mode, timeoutMs, failOn } = options;
   const rootDir = path.resolve(directory);
   const stat = fs.statSync(rootDir, { throwIfNoEntry: false });
   if (!stat) throw new Error('目标目录不存在，请检查路径。');
@@ -209,6 +218,11 @@ async function main(args) {
   if (options.input && !Array.isArray(input) && (!input || typeof input !== 'object')) {
     throw new Error('--input 需要检查数据对象或发现列表。');
   }
+  const reportInput = command === 'report' && !Array.isArray(input) ? input : null;
+  const targetOs = !options.hasExplicitOs && Array.isArray(reportInput?.targetOs) && reportInput.targetOs.length
+    ? reportInput.targetOs : options.targetOs;
+  const testedInCi = reportInput?.testedInCi ??
+    Object.entries(reportInput?.osMatrix ?? {}).filter(([, row]) => row?.testedInCi).map(([target]) => target);
 
   const explicitCli = ['fuzz', 'lifecycle'].includes(command) && options.cmd;
   const walk = explicitCli || (command === 'report' && input?.recon) ? null : walkRepo(rootDir);
@@ -224,6 +238,7 @@ async function main(args) {
   let claims = command === 'report' ? input?.claims ?? [] : [];
   let fuzz = command === 'report' ? input?.fuzz ?? [] : [];
   const configTorture = command === 'report' ? input?.configTorture ?? [] : [];
+  const extraSkipped = [];
   const lifecycle = command === 'report' ? input?.lifecycle ?? [] : [];
   let sandbox = command === 'report' ? input?.sandbox ?? null : null;
   let output = command === 'preflight' ? preflight : recon;
@@ -244,7 +259,8 @@ async function main(args) {
   }
   if (command === 'fuzz') {
     if (options.cmd) {
-      fuzz = [await fuzzCli(options.cmd, options.args?.split(',') ?? [], fuzzOptions)];
+      const entry = resolveEntrypoint(rootDir, options);
+      fuzz = [await fuzzCli(entry.cmd, entry.args, fuzzOptions)];
       output = fuzz[0];
     } else {
       const bins = (recon.entrypoints?.bins ?? []).filter((file) =>
@@ -252,7 +268,8 @@ async function main(args) {
       if (!bins.length) throw new Error('未检测到可执行的 JS bin 入口，请通过 --cmd <命令> 指定。');
       for (const file of bins) {
         if (controller.signal.aborted) return;
-        fuzz.push(await fuzzCli(process.execPath, [path.resolve(rootDir, file)], {
+        const entry = resolveCommandAndArgs(rootDir, process.execPath, [file]);
+        fuzz.push(await fuzzCli(entry.cmd, entry.args, {
           ...fuzzOptions, label: file, expectedVersion: recon.version ?? null,
         }));
       }
@@ -263,7 +280,8 @@ async function main(args) {
       if (controller.signal.aborted) return;
       const absolute = path.resolve(rootDir, file);
       if (/\.[cm]?js$/i.test(file) && fs.statSync(absolute, { throwIfNoEntry: false })?.isFile()) {
-        fuzz.push(await fuzzCli(process.execPath, [absolute], {
+        const entry = resolveCommandAndArgs(rootDir, process.execPath, [file]);
+        fuzz.push(await fuzzCli(entry.cmd, entry.args, {
           ...fuzzOptions, label: file, expectedVersion: recon.version ?? null,
         }));
       }
@@ -274,18 +292,19 @@ async function main(args) {
   const configuredTimeout = projectConfig?.timeoutMs;
   const projectTimeout = Number.isInteger(configuredTimeout) && configuredTimeout >= 1 &&
     configuredTimeout <= 2147483647 ? configuredTimeout : undefined;
+  const configFiles = options['config-file']?.split(',').map((file) => file.trim()) ?? projectConfig?.configFiles;
   if (command === 'config-torture' ||
-      (command === 'all' && mode !== 'quick' && !options.noExec && projectConfig?.configFiles?.length)) {
+      (command === 'all' && mode !== 'quick' && !options.noExec && configFiles?.length)) {
     const entry = configEntrypoint(rootDir, recon, options);
     if (!entry && command === 'config-torture') {
       throw new Error('未检测到启动入口，请设置 startCmd 或通过 --cmd <命令> 指定。');
     }
+    if (!entry) extraSkipped.push({ entry: 'config-torture', reason: '已声明 configFiles 但缺少 startCmd / --cmd 或可执行 bin' });
     if (entry && !controller.signal.aborted) {
-      const configFiles = options['config-file']?.split(',').map((file) => file.trim()) ??
-        (Array.isArray(projectConfig?.configFiles) ? projectConfig.configFiles : undefined);
       output = await tortureConfig(entry.cmd, entry.args, {
-        ...fuzzOptions, timeoutMs: timeoutMs ?? projectTimeout, configFiles, label: entry.label,
-        allowGracefulReject: Boolean(options['allow-graceful-reject']),
+        ...fuzzOptions, timeoutMs: timeoutMs ?? projectTimeout, configFiles, label: entry.label, sourceRoot: rootDir,
+        expectWrite: Boolean(options['expect-write'] || projectConfig?.expectWrite),
+        allowGracefulReject: Boolean(options['allow-graceful-reject'] || projectConfig?.allowGracefulReject),
       });
       configTorture.push(output);
     }
@@ -306,7 +325,8 @@ async function main(args) {
   }
 
   if (controller.signal.aborted) return;
-  const data = buildReportData({ recon, claims, findings, fuzz, configTorture, lifecycle, sandbox, preflight, mode, targetOs });
+  const data = buildReportData({ recon, claims, findings, fuzz, configTorture, lifecycle, sandbox, preflight,
+    mode, targetOs, testedInCi, extraSkipped });
   const isReport = command === 'all' || command === 'report';
   const reportFormat = options.format === 'md' || options.format === 'summary';
   printResult(isReport || reportFormat ? data : output, options, isReport);

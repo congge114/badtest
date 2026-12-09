@@ -14,14 +14,14 @@ export const normalizeSeverity = (sev) => shortSeverity[sev] ?? 'P3-Minor';
 const statuses = ['VERIFIED_FAIL', 'CAPABILITY_BLOCKER', 'STATIC_DEFECT', 'UNVERIFIED_NEEDS_OS'];
 const allOs = ['macos', 'windows', 'linux'];
 const rank = (values, value) => values.includes(value) ? values.indexOf(value) : values.length;
-const isSyntaxOnly = (entry) => /^(?:py_compile|node --check|sh -n|bash -n|PyInstaller \.spec)/i.test(entry);
+const isSyntaxOnly = (entry) => /^(?:py_compile|node --(?:check|version)|(?:ba|z)?sh -n|PyInstaller \.spec)/i.test(entry);
 
 export function deduplicateFindings(findings) {
   const unique = new Map();
   for (const raw of findings) {
     const finding = { ...raw, severity: normalizeSeverity(raw.severity) };
-    const { ruleId, file, line, evidence } = finding;
-    const key = JSON.stringify([ruleId, file, line, String(evidence ?? '').slice(0, 80),
+    const { ruleId, file, line, evidence, repro } = finding;
+    const key = JSON.stringify([ruleId, file, line, String(evidence ?? ''), String(repro ?? ''),
       finding.severity, finding.confidence, finding.status]);
     const previous = unique.get(key);
     if (!previous) {
@@ -43,7 +43,7 @@ export function deduplicateFindings(findings) {
 }
 
 export function computeVerdict(findings, recon, opts = {}) {
-  const { preflight = null, sandbox, fuzz = [], configTorture = [], lifecycle = [], targetOs = allOs } = opts;
+  const { preflight = null, sandbox, fuzz = [], configTorture = [], lifecycle = [], targetOs = allOs, extraSkipped = [] } = opts;
   const additionalFindings = [...(preflight?.findings ?? []), ...lifecycle.flatMap((item) => item.findings ?? [])];
   if (additionalFindings.length) findings = deduplicateFindings([...findings, ...additionalFindings]);
   const counts = { P0: 0, P1: 0, P2: 0, P3: 0, byCategory: Object.create(null) };
@@ -58,17 +58,31 @@ export function computeVerdict(findings, recon, opts = {}) {
   const localOs = sandbox?.hostOs ??
     ({ darwin: 'macos', win32: 'windows', linux: 'linux' }[recon.host?.platform ?? process.platform] || 'linux');
   const localChecks = sandbox?.checks ?? [];
-  const localBlockers = localChecks.filter(({ blocker }) => blocker === true).length;
-  const executedLocalChecks = localChecks.filter(({ blocker }) => blocker !== true);
-  const dynamicRuns = [...fuzz, ...configTorture, ...lifecycle];
-  const executedLocally = Boolean(executedLocalChecks.length || dynamicRuns.some((item) => item.casesRun));
-  const failedLocally = executedLocalChecks.some(({ passed }) => !passed) ||
-    dynamicRuns.some((item) => item.findings?.some((finding) => finding.status === 'VERIFIED_FAIL'));
+  const sandboxEntrypoints = sandbox?.executedEntrypoints ?? [];
+  const executedFuzz = fuzz.filter(item => item.casesRun > 0);
+  const executedConfigTorture = configTorture.filter(item => item.casesRun > 0);
+  const executedLifecycle = lifecycle.filter(item => item.casesRun > 0);
+  const dynamicRuns = [...executedFuzz, ...executedConfigTorture, ...executedLifecycle];
+  const uncoveredEntrypoints = [...(sandbox?.skippedEntrypoints ?? []), ...extraSkipped];
+  let allBehavioral = targetOs.length > 0;
+  let hasRuntimeEvidence = false;
+  let hasLocalFailureOrBlocker = false;
   const osMatrix = Object.fromEntries(targetOs.map((target) => {
+    const checksOnOs = localChecks.filter(item => (item.hostOs ?? localOs) === target);
+    const executedChecks = checksOnOs.filter(({ blocker }) => blocker !== true);
+    const localBlockers = checksOnOs.length - executedChecks.length;
+    const runsOnOs = dynamicRuns.filter(item => (item.hostOs ?? localOs) === target);
+    const executedOnOs = Boolean(executedChecks.length || runsOnOs.length);
+    const failedOnOs = executedChecks.some(({ passed }) => !passed) ||
+      runsOnOs.some(item => item.passed < item.casesRun ||
+        item.findings?.some(finding => finding.status === 'VERIFIED_FAIL'));
+    const hasBehavioralOnOs = runsOnOs.length > 0 || executedChecks.some(({ name }) =>
+      name ? !isSyntaxOnly(name) : target === localOs && sandboxEntrypoints.some(entry => !isSyntaxOnly(entry)));
     const applicable = findings.filter(({ os }) => !os?.length || os.includes(target));
     const matrix = {
-      testedLocally: target === localOs && executedLocally,
-      testedInContainer: target === 'linux' && Boolean(sandbox?.container?.checks?.some((item) => item.passed)),
+      testedLocally: executedOnOs,
+      testedInContainer: target === 'linux' && Boolean(sandbox?.container?.checks?.some(item =>
+        item.passed && item.behavioral === true)),
       testedInCi: Boolean(opts.testedInCi?.includes(target)),
       configuredInCi: Boolean((recon.ci?.configuredOs ?? recon.ci?.testedOs)?.includes(target)),
       blockers: applicable.filter(({ status }) => status === 'CAPABILITY_BLOCKER').length,
@@ -76,11 +90,18 @@ export function computeVerdict(findings, recon, opts = {}) {
       majors: applicable.filter(({ severity }) => sevKey(severity) === 'P1').length,
       minors: applicable.filter(({ severity }) => ['P2', 'P3'].includes(sevKey(severity))).length,
     };
-    if (target === localOs) matrix.blockers = Math.max(matrix.blockers, localBlockers);
-    matrix.status = target === localOs && failedLocally ? 'VERIFIED_FAIL' :
+    const hasBehavioral = hasBehavioralOnOs || matrix.testedInContainer || matrix.testedInCi;
+    allBehavioral &&= hasBehavioral;
+    hasRuntimeEvidence ||= executedOnOs || hasBehavioral;
+    hasLocalFailureOrBlocker ||= failedOnOs || localBlockers > 0;
+    if (executedOnOs && !hasBehavioral && !failedOnOs) {
+      uncoveredEntrypoints.push({ entry: target + ':runtime-tests', reason: '仅执行语法或运行时探测，未运行功能或动态测试' });
+    }
+    matrix.blockers = Math.max(matrix.blockers, localBlockers);
+    matrix.status = failedOnOs ? 'VERIFIED_FAIL' :
       statuses.slice(0, 3).find((status) => status === 'CAPABILITY_BLOCKER'
         ? matrix.blockers > 0 : applicable.some((item) => item.status === status)) ??
-      (matrix.testedLocally || matrix.testedInContainer || matrix.testedInCi ? 'VERIFIED_PASS' : 'UNVERIFIED_NEEDS_OS');
+      (hasBehavioral ? 'VERIFIED_PASS' : 'UNVERIFIED_NEEDS_OS');
     return [target, matrix];
   }));
 
@@ -90,34 +111,29 @@ export function computeVerdict(findings, recon, opts = {}) {
   });
   const staticOrSimulatedOs = targetOs.filter(target => !nativeTestedOs.includes(target));
   const executedEntrypoints = [...new Set([
-    ...(sandbox?.executedEntrypoints ?? []), ...fuzz.map(({ target }) => 'fuzz:' + target),
-    ...configTorture.map(({ target }) => 'config-torture:' + target),
-    ...lifecycle.map(({ target }) => 'lifecycle:' + target),
+    ...sandboxEntrypoints, ...executedFuzz.map(({ target }) => 'fuzz:' + target),
+    ...executedConfigTorture.map(({ target }) => 'config-torture:' + target),
+    ...executedLifecycle.map(({ target }) => 'lifecycle:' + target),
   ])];
-  const hasBehavioral = executedEntrypoints.some((entry) => !isSyntaxOnly(entry)) ||
-    Object.values(osMatrix).some((row) => row.testedInContainer || row.testedInCi);
-  if (!hasBehavioral && osMatrix[localOs]?.status === 'VERIFIED_PASS') {
-    osMatrix[localOs].status = 'UNVERIFIED_NEEDS_OS';
+  uncoveredEntrypoints.push(...staticOrSimulatedOs.map(entry => ({ entry, reason: '仅静态检查或模拟验证' })));
+  if (!executedEntrypoints.length && !hasRuntimeEvidence) {
+    uncoveredEntrypoints.push({ entry: '动态入口', reason: '未运行动态入口' });
   }
-  const uncoveredEntrypoints = [
-    ...(sandbox?.skippedEntrypoints ?? []),
-    ...staticOrSimulatedOs.map(entry => ({ entry, reason: '仅静态检查或模拟验证' })),
-  ];
-  if (!executedEntrypoints.length) uncoveredEntrypoints.push({ entry: '动态入口', reason: '未运行动态入口' });
-  else if (!hasBehavioral) uncoveredEntrypoints.push({ entry: 'runtime-tests', reason: '仅执行语法检查，未运行功能或动态测试' });
-  const level = !executedEntrypoints.length ? 'STATIC_ONLY' : uncoveredEntrypoints.length ? 'PARTIAL' : 'FULL';
+  const level = !hasRuntimeEvidence && !executedEntrypoints.length ? 'STATIC_ONLY' :
+    !allBehavioral || uncoveredEntrypoints.length ? 'PARTIAL' : 'FULL';
   const coverage = { level, nativeTestedOs, staticOrSimulatedOs, executedEntrypoints, uncoveredEntrypoints };
 
   let verdict = 'GO (CLEAN)';
-  if (findings.some(({ severity, status, confidence: certainty }) =>
-    sevKey(severity) === 'P0' && (status === 'VERIFIED_FAIL' || certainty === 'HIGH'))) {
+  const gateBlocked = findings.some(({ severity, status, confidence: certainty }) =>
+    sevKey(severity) === 'P0' && (status === 'VERIFIED_FAIL' || certainty === 'HIGH'));
+  if (gateBlocked) {
     verdict = 'NO-GO (BLOCKED)';
-  } else if (P1) {
+  } else if (P0 || P1) {
     verdict = 'CONDITIONAL GO (RISKY)';
-  } else if (P2 || P3 || localBlockers || failedLocally || level !== 'FULL') {
+  } else if (P2 || P3 || hasLocalFailureOrBlocker || level !== 'FULL') {
     verdict = 'GO (WITH WARNINGS)';
   }
-  return { counts, score, osMatrix, verdict, coverage };
+  return { counts, score, osMatrix, verdict, gateBlocked, coverage };
 }
 
 export function generateCiMatrixYaml(recon) {
@@ -127,12 +143,16 @@ export function generateCiMatrixYaml(recon) {
     steps.push('      - uses: actions/setup-node@v4', '        with:', '          node-version: 22',
       '      - run: npm install', '      - run: npm test --if-present');
   }
-  const usesPytest = recon.entrypoints?.pythonTests?.some(file => file.includes('pytest')) ||
-    recon.entrypoints?.pytestConfig?.length > 0;
-  if (languages.has('python') || usesPytest) {
+  const hasPython = languages.has('python') || Boolean(recon.entrypoints?.pythonMains?.length ||
+    recon.entrypoints?.pythonTests?.length || recon.entrypoints?.pytestConfig?.length);
+  const usesPytest = Boolean(recon.entrypoints?.pythonTests?.length || recon.entrypoints?.pytestConfig?.length ||
+    (hasPython && recon.tooling?.hasPytest));
+  if (hasPython) {
     steps.push('      - uses: actions/setup-python@v5', '        with:', "          python-version: '3.x'");
     if (usesPytest) {
-      if (recon.manifests?.includes('requirements.txt')) steps.push('      - run: pip install -r requirements.txt');
+      for (const requirements of ['requirements.txt', 'requirements-dev.txt']) {
+        if (recon.manifests?.includes(requirements)) steps.push('      - run: pip install -r ' + requirements);
+      }
       steps.push('      - run: pip install pytest', '      - run: pytest -q');
     } else {
       steps.push('      - run: python -m unittest discover');
@@ -159,7 +179,7 @@ export function generateCiMatrixYaml(recon) {
 
 export function buildReportData({
   recon, claims = [], findings = [], fuzz = [], configTorture = [], lifecycle = [], sandbox = null, preflight = null,
-  mode = 'standard', targetOs = allOs, generatedAt = new Date().toISOString(),
+  mode = 'standard', targetOs = allOs, testedInCi, extraSkipped = [], generatedAt = new Date().toISOString(),
 }) {
   const fuzzRuns = Array.isArray(fuzz) ? fuzz : [fuzz].filter(Boolean);
   const configRuns = Array.isArray(configTorture) ? configTorture : [configTorture].filter(Boolean);
@@ -175,7 +195,8 @@ export function buildReportData({
   return {
     generatedAt, mode, targetOs, recon, claims: claimList, findings: combined, fuzz: fuzzRuns,
     configTorture: configRuns, lifecycle: lifecycleRuns, sandbox, preflight,
-    ...computeVerdict(combined, recon, { targetOs, fuzz: fuzzRuns, configTorture: configRuns, lifecycle: lifecycleRuns, sandbox }),
+    ...computeVerdict(combined, recon, { targetOs, testedInCi, fuzz: fuzzRuns, configTorture: configRuns,
+      lifecycle: lifecycleRuns, sandbox, extraSkipped }),
     ciMatrixYaml: recon.ci?.has3OsMatrix ? null : generateCiMatrixYaml(recon),
   };
 }

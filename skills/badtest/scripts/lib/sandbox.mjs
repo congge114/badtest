@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { loadBadtestIgnore, isRuleSuppressed } from './fs-walk.mjs';
 import { isRelativeCommand, parseVerifyCommand } from './preflight.mjs';
 import { makeFinding, readJsonSafe, safeReadText, toPosix } from './utils.mjs';
 
@@ -52,6 +53,7 @@ function specReferences(source) {
 
 export async function runSandbox(rootDir, recon, opts = {}) {
   rootDir = path.resolve(rootDir);
+  const ignoreCfg = loadBadtestIgnore(rootDir);
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'badtest-sandbox-'));
   const copy = path.join(tempDir, opts.mode === 'nuclear' ? 'badtest 空格' : 'repo');
   const result = {
@@ -66,6 +68,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
   const execute = entry => result.executedEntrypoints.push(entry);
   const skip = (entry, reason) => result.skippedEntrypoints.push({ entry, reason });
   const add = (ruleId, severity, category, title, file, evidence, repro, recommendation, status = 'VERIFIED_FAIL') => {
+    if (isRuleSuppressed(ignoreCfg, ruleId, file)) return;
     result.findings.push(makeFinding({
       ruleId, severity, category, status, confidence: 'HIGH',
       title, file, line: null, os: [hostOs], evidence, repro,
@@ -83,7 +86,10 @@ export async function runSandbox(rootDir, recon, opts = {}) {
       filter(source) {
         if (source === rootDir) return true;
         const name = path.basename(source);
-        return !excluded.has(name) && !name.endsWith('.tgz') && !fs.lstatSync(source).isSymbolicLink();
+        if (excluded.has(name) || name.endsWith('.tgz')) return false;
+        const stat = fs.lstatSync(source);
+        const relPosix = toPosix(path.relative(rootDir, source));
+        return !stat.isSymbolicLink() && !ignoreCfg.pathMatchers.some(match => match(relPosix, stat.isDirectory()));
       },
     });
 
@@ -179,7 +185,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
     }
 
     if (process.platform !== 'win32') {
-      for (const file of files.filter((item) => item.endsWith('.sh'))) {
+      for (const file of files.filter((item) => item.endsWith('.sh') || item.endsWith('.bash'))) {
         const descriptor = fs.openSync(file, 'r');
         const buffer = Buffer.alloc(256);
         let length;
@@ -190,7 +196,8 @@ export async function runSandbox(rootDir, recon, opts = {}) {
         }
         const shebang = buffer.toString('utf8', 0, length).split('\n', 1)[0].trimEnd();
         const shell = /^#!.*(?:\/|\s)bash(?:\s|$)/.test(shebang) ? 'bash'
-          : /^#!\s*(?:\/bin\/sh|\/usr\/bin\/env\s+sh)(?:\s|$)/.test(shebang) ? 'sh' : null;
+          : /^#!\s*(?:\/bin\/sh|\/usr\/bin\/env\s+sh)(?:\s|$)/.test(shebang) ? 'sh'
+          : file.endsWith('.bash') && !shebang.startsWith('#!') ? 'bash' : null;
         if (!shell) continue;
         const relative = toPosix(path.relative(copy, file));
         execute(shell + ' -n ' + relative);
@@ -213,27 +220,37 @@ export async function runSandbox(rootDir, recon, opts = {}) {
     const isolatedEnv = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home };
     const skipExecution = opts.noExec ? '已指定 --no-exec' : opts.mode === 'quick' ? 'quick 模式跳过动态测试' : null;
     if (recon.languages?.includes('Python') || pythonMains.length || pythonTests.length) {
-      const pyFiles = files.filter(file => file.endsWith('.py')).slice(0, 40).map(file => path.relative(copy, file));
+      const pyFiles = files.filter(file => file.endsWith('.py')).map(file => path.relative(copy, file));
       if (!pythonBin && pyFiles.length) skip('py_compile', '未找到 Python 解释器');
       if (pythonBin && pyFiles.length) {
-        const compiled = run(pythonBin, ['-m', 'py_compile', '--', ...pyFiles], timeout, isolatedEnv);
-        const reason = compiled.status === 0 ? null : processTail(compiled);
-        const check = { name: 'py_compile', passed: compiled.status === 0 };
-        if (reason) check.reason = reason;
-        if (compiled.error || compiled.signal) check.blocker = true;
-        result.checks.push(check);
-        if (check.blocker) {
-          skip('py_compile', reason);
-          add('PREFLIGHT_MISSING_RUNTIME', 'P2-Major', 'FOOLPROOF', 'Python 编译检查无法运行', null,
-            reason, 'python -m py_compile <文件>', '检查 Python 环境与执行超时设置', 'CAPABILITY_BLOCKER');
-        } else {
-          execute('py_compile');
-          if (!check.passed) {
+        const check = { name: 'py_compile', passed: true, checked: 0, total: pyFiles.length, truncated: false };
+        const targets = pyFiles.slice(0, 1000);
+        for (let index = 0; index < targets.length; index += 100) {
+          const chunk = targets.slice(index, index + 100);
+          const compiled = run(pythonBin, ['-m', 'py_compile', '--', ...chunk], timeout, isolatedEnv);
+          if (compiled.error || compiled.signal) {
+            check.passed = false;
+            check.reason ??= processTail(compiled);
+            skip('py_compile', check.reason);
+            add('PREFLIGHT_MISSING_RUNTIME', 'P2-Major', 'FOOLPROOF', 'Python 编译检查无法运行', null,
+              check.reason, 'python -m py_compile <文件>', '检查 Python 环境与执行超时设置', 'CAPABILITY_BLOCKER');
+            break;
+          }
+          check.checked += chunk.length;
+          if (compiled.status !== 0) {
+            check.passed = false;
+            const reason = processTail(compiled);
+            check.reason ??= reason;
             const file = /\bFile "([^"]+)"/.exec(compiled.stderr ?? '')?.[1];
             add('BUG_PYTHON_SYNTAX', 'P0-Blocker', 'BUG', 'Python 文件语法错误', file ? toPosix(file) : null,
               reason, 'python -m py_compile <文件>', '修复语法错误后重新检查');
           }
         }
+        check.truncated = check.total > check.checked;
+        if (check.truncated) skip('py_compile', `仅检查 ${check.checked}/${check.total} 个 Python 文件`);
+        if (check.checked) execute('py_compile');
+        else check.blocker = true;
+        result.checks.push(check);
       }
 
       if (pythonTests.length) {
@@ -314,9 +331,26 @@ export async function runSandbox(rootDir, recon, opts = {}) {
     for (const file of new Set([...pythonMains, ...appEntrypoints])) {
       if (!result.skippedEntrypoints.some(({ entry }) => entry === file)) skip(file, '未直接启动应用入口');
     }
-    for (const { id, label, cmd, args: inferredArgs } of testCommands) {
+    const verifiedTests = result.executedEntrypoints.includes('verifyCmd');
+    const selectors = [];
+    if (verifiedTests && binary === 'npm' && (args.includes('test') || args.includes('t'))) {
+      for (const [index, arg] of args.entries()) {
+        const match = /^(--prefix|--workspace|-w)(?:=(.+))?$/.exec(arg);
+        if (match) selectors.push({ flag: match[1], value: match[2] ?? args[index + 1] });
+      }
+    }
+    for (const { id, label, cmd, args: inferredArgs, cwd, source } of testCommands) {
       if (id === 'config' || id === 'pytest') continue;
-      if (result.executedEntrypoints.includes('verifyCmd') && binary === cmd &&
+      if (cwd && cwd !== '.') {
+        const manifest = selectors.some(({ flag }) => flag !== '--prefix')
+          ? readJsonSafe(path.resolve(copy, source)).data : null;
+        if (!selectors.some(({ flag, value }) => value && (path.resolve(copy, value) === path.resolve(copy, cwd) ||
+            (flag !== '--prefix' && value === manifest?.name)))) {
+          skip(label, '未在沙盒自动运行工作区子包测试');
+        }
+        continue;
+      }
+      if (verifiedTests && binary === cmd &&
         JSON.stringify(args) === JSON.stringify(inferredArgs)) continue;
       skip(label, '未运行推断的测试命令');
     }
@@ -335,7 +369,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
             const targets = jsBins.length ? jsBins : [null];
             const runs = targets.map((file) => run(command, [...args, 'node',
               ...(file === null ? ['--version'] : ['--check', './' + toPosix(path.normalize(file))])]));
-            return { image, passed: runs.every(({ status }) => status === 0) };
+            return { image, passed: runs.every(({ status }) => status === 0), behavioral: false };
           });
           result.container = { available: true, executed: true, checks: containerChecks };
         }
