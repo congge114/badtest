@@ -2,16 +2,22 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { runCaseSensitiveCheck } from '../skills/badtest/scripts/lib/case-sensitive.mjs';
 import { extractClaims } from '../skills/badtest/scripts/lib/claims.mjs';
 import { tortureConfig } from '../skills/badtest/scripts/lib/config-torture.mjs';
+import { createEvilFiles } from '../skills/badtest/scripts/lib/evil-corpus.mjs';
 import { captureHangForensics } from '../skills/badtest/scripts/lib/forensics.mjs';
 import { isRuleSuppressed, walkRepo } from '../skills/badtest/scripts/lib/fs-walk.mjs';
 import { fuzzCli, runCase } from '../skills/badtest/scripts/lib/fuzz-cli.mjs';
+import { assertLoopbackUrl, fuzzHttp } from '../skills/badtest/scripts/lib/fuzz-http.mjs';
 import { runLifecycle } from '../skills/badtest/scripts/lib/lifecycle.mjs';
+import { findMutants, runMutationCheck } from '../skills/badtest/scripts/lib/mutate.mjs';
 import { runPreflight } from '../skills/badtest/scripts/lib/preflight.mjs';
 import { runRecon } from '../skills/badtest/scripts/lib/recon.mjs';
 import { buildReportData, computeVerdict, deduplicateFindings, generateCiMatrixYaml, renderMarkdownReport, writeReports } from '../skills/badtest/scripts/lib/report.mjs';
@@ -34,10 +40,10 @@ function write(root, file, content) {
 }
 
 function temporaryTest(name, run, options = {}) {
-  test(name, options, async () => {
+  test(name, options, async context => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'badtest-test-'));
     try {
-      await run(root);
+      await run(root, context);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -196,6 +202,135 @@ temporaryTest('config torture detects corrupt saves and lost writes and accepts 
   assert.deepEqual(saved.findings, []);
   assert.equal(saved.configIntegrity[0].validJson, true);
   assert.equal(saved.configIntegrity[0].modified, true);
+});
+
+temporaryTest('CLI fuzz creates real file fixtures and follows up to four help subcommands', async root => {
+  const files = new Map(createEvilFiles(root).map(item => [item.name, item.path]));
+  assert.equal(fs.statSync(files.get('empty.bin')).size, 0);
+  assert.equal(fs.readFileSync(files.get('deep-nested.json'), 'utf8'), '['.repeat(500) + '0' + ']'.repeat(500));
+  assert.deepEqual(fs.readFileSync(files.get('invalid-utf8.txt')), Buffer.from([0xff, 0xfe, 0x80, 0xc0, 0xaf, 0x0a]));
+  assert.equal(fs.readFileSync(files.get('bom-crlf.json'), 'utf8'), '\uFEFF{"ok":true}\r\n');
+  assert.equal(JSON.parse(fs.readFileSync(files.get('proto-pollution.json'), 'utf8')).__proto__.polluted, true);
+  if (isWindows) assert.equal(files.has('escape-link'), false);
+  else assert.equal(fs.readlinkSync(files.get('escape-link')), path.join(os.tmpdir(), 'badtest-nonexistent-escape-target'));
+
+  const script = write(root, 'fixture-cli.mjs', [
+    'import fs from "node:fs";',
+    'const [first, second] = process.argv.slice(2);',
+    'if (first === "--help") console.log("  options  Heading\\n  alpha  First\\n  alpha  Duplicate\\n  beta  Second\\n  gamma  Third\\n  delta  Fourth\\n  extra  Fifth");',
+    'if (second === "--help") console.log("usage");',
+    'if (first?.includes("evil-files") && fs.lstatSync(first)) console.error("    at read (fixture.mjs:1:1)");',
+  ].join('\n'));
+  const result = cliJson(0, 'fuzz', root, '--cmd', process.execPath, '--args', script, '--mode', 'quick', '--fuzz-files');
+  assert.equal(result.findings.filter(item => item.ruleId === 'CLI_RAW_STACKTRACE' && item.evidence.startsWith('file:')).length,
+    files.size);
+  const subcommands = await fuzzCli(process.execPath, [script], { mode: 'quick', fuzzSubcommands: true });
+  assert.equal(subcommands.casesRun, 15);
+  assert.deepEqual(subcommands.findings.filter(item => item.ruleId === 'FOOL_EXIT_ZERO_ON_ERROR' &&
+    item.evidence.startsWith('subcmd:')).map(item => item.evidence.split(':')[1]), ['alpha', 'beta', 'gamma', 'delta']);
+});
+
+temporaryTest('config crash test checks JSON and attempts restart with the same stale lock', root => {
+  const script = write(root, 'config-crash.mjs', [
+    'import fs from "node:fs";',
+    'if (process.env.BADTEST_CRASH_PROBE) {',
+    '  fs.writeFileSync(process.env.BADTEST_CONFIG_FILE, "{");',
+    '  fs.writeFileSync("config.lock", "locked");',
+    '  setInterval(() => {}, 1000);',
+    '} else if (fs.existsSync("config.lock")) process.exitCode = 4;',
+  ].join('\n'));
+  const result = cliJson(0, 'config-torture', root, '--cmd', process.execPath, '--args', script,
+    '--mode', 'quick', '--crash-test');
+  assert.equal(result.casesRun - result.passed, 1);
+  assert.match(finding(result.findings, 'FOOL_CONFIG_CORRUPTED_ON_CRASH').evidence, /sigkill-mid-write/);
+  assert.match(finding(result.findings, 'FOOL_STALE_LOCK_RECOVERY_FAIL').evidence, /code=4.*config\.lock/);
+});
+
+temporaryTest('lifecycle finds stale locks, growing disk use and a failed crash restart', root => {
+  const script = write(root, 'lifecycle-crash.mjs', [
+    'import fs from "node:fs";',
+    'fs.mkdirSync("nested", { recursive: true });',
+    'if (process.env.BADTEST_CRASH_PROBE) {',
+    '  fs.writeFileSync("nested/crash.pid", "123");',
+    '  setInterval(() => {}, 1000);',
+    '} else if (fs.existsSync("nested/crash.pid")) process.exitCode = 5;',
+    'else {',
+    '  fs.writeFileSync("nested/leftover.lock", "locked");',
+    '  fs.appendFileSync("nested/log", Buffer.alloc(400 * 1024));',
+    '}',
+  ].join('\n'));
+  const result = cliJson(0, 'lifecycle', root, '--cmd', process.execPath, '--args', script, '--repeat', '4', '--crash-recovery');
+  finding(result.findings, 'LIFECYCLE_STALE_LOCK');
+  finding(result.findings, 'LIFECYCLE_DISK_LEAK');
+  finding(result.findings, 'LIFECYCLE_CRASH_RECOVERY_FAIL');
+  assert.equal(result.rounds.length, 4);
+  assert.equal(result.rounds.at(-1).diskBytes - result.rounds[0].diskBytes, 1200 * 1024);
+  assert.deepEqual(result.crashRecovery, {
+    executed: true, killedMidRun: true, staleLocksBeforeRestart: ['crash.pid', 'leftover.lock'].map(file => path.join('nested', file)),
+    recovered: false, code: 5, timedOut: false,
+  });
+});
+
+temporaryTest('HTTP checks stay on loopback and honor no-exec', async root => {
+  for (const url of ['https://example.org', 'http://127.0.0.1.example.org', 'file://localhost/']) {
+    assert.throws(() => assertLoopbackUrl(url), /仅允许测试本机回环地址/);
+  }
+  assert.equal(assertLoopbackUrl('http://[::1]:8080').hostname, '[::1]');
+  await assert.rejects(fuzzHttp('http://127.0.0.1', { routes: ['//example.org'] }), /同一本机服务/);
+  const url = 'http://127.0.0.1:1';
+  write(root, '.badtest.json', { httpUrl: url, httpRoutes: ['/api'] });
+  assert.equal(runRecon(root).projectConfig.valid, true);
+  const skipped = cliJson(0, 'fuzz-http', root, '--no-exec');
+  assert.deepEqual([skipped.target, skipped.skipped, skipped.casesRun, skipped.checks], [url, true, 0, []]);
+});
+
+temporaryTest('HTTP integration detects bad-input errors and loss of a loopback service', async (root, context) => {
+  let requests = 0;
+  let healthRequests = 0;
+  const postSizes = [];
+  const server = createServer(async (req, res) => {
+    requests++;
+    res.setHeader('Connection', 'close');
+    if (req.url !== '/api') {
+      res.writeHead(404).end();
+    } else if (req.method === 'POST') {
+      let size = 0;
+      for await (const chunk of req) size += chunk.length;
+      postSizes.push(size);
+      res.writeHead(500).end('Error\n    at handler (server.mjs:1:1)');
+    } else {
+      if (++healthRequests === 6) server.close();
+      res.writeHead(200).end('OK');
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+  } catch (error) {
+    if (!['EACCES', 'EPERM'].includes(error.code)) throw error;
+    context.skip('Loopback socket binding is restricted: ' + error.code);
+    return;
+  }
+  try {
+    const url = 'http://127.0.0.1:' + server.address().port;
+    write(root, '.badtest.json', { httpUrl: url, httpRoutes: ['/api'] });
+    const skipped = cliJson(0, 'fuzz-http', root, '--no-exec');
+    assert.deepEqual([skipped.target, skipped.skipped, skipped.casesRun, requests], [url, true, 0, 0]);
+    const result = await fuzzHttp(url, { routes: ['/api'] });
+    finding(result.findings, 'HTTP_5XX_ON_BAD_INPUT');
+    finding(result.findings, 'HTTP_RAW_STACKTRACE');
+    finding(result.findings, 'HTTP_SERVER_CRASHED');
+    assert.equal(postSizes.at(-1), 256 * 1024);
+    assert.equal(result.checks.find(check => check.name === 'concurrent-burst').passed, true);
+    const report = buildReportData({ recon: {}, fuzzHttp: [result] });
+    assert.ok(report.coverage.executedEntrypoints.includes('fuzz-http:' + url));
+    assert.equal(report.osMatrix[result.hostOs].status, 'VERIFIED_FAIL');
+    const blocked = await fuzzHttp(url);
+    assert.equal(blocked.blocker, true);
+    finding(blocked.findings, 'HTTP_SERVER_UNREACHABLE');
+  } finally {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+  }
 });
 
 temporaryTest('lifecycle records intermittent failures and timeout forensics in round order', async root => {
@@ -693,6 +828,111 @@ temporaryTest('preflight rejects invalid JSON and reports unavailable tools as c
   }
   assert.equal(buildReportData({ recon, preflight: missing }).counts.P0, 0);
   assert.equal(computeVerdict([], recon, { preflight: missing }).counts.P2, 3);
+});
+
+temporaryTest('release rules report undeclared production dependencies and honor declarations and aliases', root => {
+  write(root, 'package.json', {
+    name: 'fixture', dependencies: { 'declared-pkg': '*' }, optionalDependencies: { optional: '*' },
+    peerDependencies: { peer: '*' }, devDependencies: { dev: '*' },
+  });
+  write(root, 'tsconfig.json', '{ // path aliases\n "compilerOptions": { "paths": { "lib/*": ["./src/*"] } } }');
+  write(root, 'app.ts', [
+    "import 'ghost-pkg';", "import 'node:fs';", "import 'fs/promises';", "import 'fixture/subpath';",
+    "import '#internal';", "import '@/utils';", "import 'lib/utils';", "import 'declared-pkg/subpath';",
+    "import 'optional';", "import 'peer';", "import 'dev';",
+  ].join('\n'));
+  write(root, 'tests/app.test.mjs', "import 'test-only';\n");
+  write(root, 'requirements-prod.txt', 'pyyaml>=6\nmy-library[extra]>=1\n');
+  write(root, 'pyproject.toml', '[project]\ndependencies = [\n  "cachetools[extra]>=1", # "comment_only"\n]\n');
+  write(root, 'local.py', '');
+  write(root, 'src/local_package/__init__.py', '');
+  write(root, 'app.py', [
+    'import os, ghost_pkg', 'from another_ghost.submodule import name', 'import local, local_package',
+    'import yaml, my_library, cachetools', 'from .relative import name',
+    'try:', '    import optional_runtime', 'except ImportError:', '    optional_runtime = None',
+    'if TYPE_CHECKING:', '    import optional_typing',
+  ].join('\n'));
+  write(root, 'tests/test_app.py', 'import test_only\n');
+  const findings = scanReleaseRules(root, walkRepo(root), {});
+  const undeclared = findings.filter(item => item.ruleId === 'PKG_UNDECLARED_DEPENDENCY');
+  assert.equal(undeclared.length, 3, JSON.stringify(undeclared));
+  for (const [file, evidence, confidence] of [
+    ['app.ts', 'ghost-pkg', 'HIGH'], ['app.py', 'ghost_pkg', 'MEDIUM'], ['app.py', 'another_ghost', 'MEDIUM'],
+  ]) {
+    const item = undeclared.find(item => item.file === file && item.evidence === evidence);
+    assert.ok(item, evidence);
+    assert.equal(item.severity, 'P1-Critical');
+    assert.equal(item.category, 'PACKAGING');
+    assert.equal(item.confidence, confidence);
+  }
+  assert.equal(finding(findings, 'REL_DEVDEP_IN_PROD', 'app.ts').evidence, 'dev');
+});
+
+temporaryTest('readonly-source rejects writes to the source tree', root => {
+  write(root, 'verify.cjs', "require('node:fs').writeFileSync(require('node:path').join(process.cwd(), 'source.txt'), 'sample');\n");
+  const result = cliJson(2, 'sandbox', root, '--format', 'json', '--fail-on', 'p1',
+    '--verify-cmd', '"' + process.execPath + '" verify.cjs', '--readonly-source');
+  assert.deepEqual(result.hostileEnv.readonlySource, { supported: true, executed: true, passed: false });
+  assert.match(finding(result.findings, 'SANDBOX_READONLY_WRITE_FAIL').evidence, /EACCES|EPERM/);
+  assert.equal(result.tempDirCleaned, true);
+}, { skip: isWindows || process.getuid?.() === 0 });
+
+temporaryTest('readonly-source allows writes to the isolated temp directory', root => {
+  write(root, 'verify.cjs', "require('node:fs').writeFileSync(require('node:path').join(require('node:os').tmpdir(), 'tmp.txt'), 'sample');\n");
+  const result = cliJson(0, 'sandbox', root, '--format', 'json',
+    '--verify-cmd', '"' + process.execPath + '" verify.cjs', '--readonly-source');
+  assert.deepEqual(result.hostileEnv.readonlySource, isWindows ? {
+    supported: false, executed: false, passed: false, reason: 'Windows 暂跳过只读源码树 chmod 校验',
+  } : { supported: true, executed: true, passed: true });
+  assert.equal(result.tempDirCleaned, true);
+});
+
+temporaryTest('locale-tz catches failures under both profiles', root => {
+  write(root, 'verify.cjs', [
+    "if (process.env.LANG === 'C' && process.env.TZ === 'UTC') throw Error('C locale');",
+    "if (process.env.TZ === 'Pacific/Kiritimati') throw Error('UTC+14 timezone');",
+  ].join('\n'));
+  const result = cliJson(2, 'sandbox', root, '--format', 'json', '--fail-on', 'p1',
+    '--verify-cmd', '"' + process.execPath + '" verify.cjs', '--locale-tz');
+  assert.equal(result.checks.find(check => check.name === 'verifyCmd').passed, true);
+  assert.deepEqual(result.hostileEnv.localeTz.map(({ profile, passed }) => [profile, passed]),
+    [['C-UTC', false], ['UTC+14', false]]);
+  assert.equal(result.findings.filter(item => item.ruleId === 'SANDBOX_LOCALE_TZ_FAIL').length, 2);
+});
+
+temporaryTest('hostile-path uses the expected directory for CLI flags and configuration', root => {
+  write(root, 'verify.cjs', "require('node:assert/strict').equal(require('node:path').basename(process.cwd()), 'badtest 空格 (测试)');\n");
+  write(root, '.badtest.json', { testCmd: [process.execPath, 'verify.cjs'] });
+  for (const flag of ['--hostile-path', '--hostile-env']) {
+    const result = cliJson(0, 'sandbox', root, '--format', 'json', flag);
+    assert.equal(result.hostileEnv.hostilePath, true);
+    assert.equal(result.checks.find(check => check.name === 'verifyCmd').passed, true);
+    if (flag === '--hostile-env') assert.equal(result.hostileEnv.localeTz.length, 2);
+  }
+  write(root, '.badtest.json', { testCmd: [process.execPath, 'verify.cjs'], hostilePath: true });
+  const result = cliJson(0, 'sandbox', root, '--format', 'json');
+  assert.equal(result.hostileEnv.hostilePath, true);
+  assert.equal(result.checks.find(check => check.name === 'verifyCmd').passed, true);
+});
+
+temporaryTest('case-sensitive check handles a sensitive host and platform capabilities', async root => {
+  write(root, 'bin.mjs', 'export default 1;\n');
+  const sensitiveHost = await runCaseSensitiveCheck(root, { host: { isCaseSensitiveFs: true } });
+  assert.deepEqual(sensitiveHost, { supported: true, alreadyCaseSensitive: true, executed: false, passed: true,
+    reason: '宿主机文件系统已区分大小写', checks: [], findings: [] });
+  const recon = { host: { isCaseSensitiveFs: false }, entrypoints: { bins: ['bin.mjs'] } };
+  const result = await runCaseSensitiveCheck(root, recon, { noExec: true });
+  if (result.executed) {
+    assert.equal(process.platform, 'darwin');
+    assert.equal(result.supported, true);
+    assert.equal(result.passed, true, JSON.stringify(result.findings));
+    assert.deepEqual(result.checks, [{ name: 'case-sensitive:node --check', file: 'bin.mjs', passed: true }]);
+  } else {
+    assert.equal(result.supported, false);
+    assert.deepEqual(result.findings, []);
+    assert.match(result.reason, process.platform === 'darwin'
+      ? /未找到 hdiutil|^hdiutil 挂载受限: / : /当前系统不支持 hdiutil/);
+  }
 });
 
 temporaryTest('sandbox checks Python syntax in the copy', async root => {
@@ -1392,6 +1632,131 @@ temporaryTest('claims parses manifests beyond one MiB and reports truncation sep
   assert.equal(findings.length, 1);
   const large = finding(findings, 'MANIFEST_TOO_LARGE', 'package.json');
   assert.deepEqual([large.severity, large.category, large.status], ['P2-Major', 'PACKAGING', 'CAPABILITY_BLOCKER']);
+});
+
+temporaryTest('mutation checks the baseline and detects weak and strong tests in a copy', async root => {
+  const source = [
+    'export function qualifies(value) {',
+    '  /* return false',
+    '     const ignored = 8 >= 4; */',
+    '  const text = "return true >= false";',
+    '  return value >= 5;',
+    '}',
+    '',
+  ].join('\r\n');
+  const production = write(root, 'src/threshold.mjs', source);
+  const testCmd = [process.execPath, 'tests/suite.mjs'];
+  const recon = { projectConfig: { data: { testCmd } } };
+  write(root, 'tests/suite.mjs', 'import "../src/threshold.mjs";\n');
+  const candidates = findMutants(root, walkRepo(root));
+  assert.deepEqual(candidates.map(({ file, line, mutated }) => [file, line, mutated]),
+    [['src/threshold.mjs', 5, '  return value > 5;']]);
+
+  const blocked = await runMutationCheck(root, {});
+  assert.equal(blocked.blocker, true);
+  finding(blocked.findings, 'MUTATION_NO_TEST_CMD');
+
+  const weak = await runMutationCheck(root, recon);
+  assert.equal(weak.baselinePassed, true);
+  assert.equal(weak.score, 0);
+  assert.equal(weak.mutants[0].status, 'SURVIVED');
+  finding(weak.findings, 'MUTATION_SURVIVED', 'src/threshold.mjs');
+
+  write(root, 'tests/suite.mjs', [
+    'import assert from "node:assert/strict";',
+    'import { qualifies } from "../src/threshold.mjs";',
+    'assert.equal(qualifies(5), true);',
+  ].join('\n'));
+  const strong = await runMutationCheck(root, recon);
+  assert.equal(strong.score, 100);
+  assert.equal(strong.mutants[0].status, 'KILLED');
+  assert.deepEqual(strong.findings, []);
+  assert.equal(fs.readFileSync(production, 'utf8'), source);
+
+  write(root, 'tests/suite.mjs', 'process.exitCode = 1;\n');
+  const failed = await runMutationCheck(root, recon);
+  assert.deepEqual([failed.executed, failed.baselinePassed, failed.score, failed.mutants, failed.findings],
+    [true, false, null, [], []]);
+});
+
+temporaryTest('mutate no-exec never launches the configured test command', root => {
+  const marker = path.join(root, 'launch-marker');
+  write(root, '.badtest.json', { testCmd: [process.execPath, 'tests/suite.mjs'] });
+  write(root, 'tests/suite.mjs', 'import fs from "node:fs";\nfs.appendFileSync(' + JSON.stringify(marker) + ', "ran");\n');
+  const skipped = cliJson(0, 'mutate', root, '--no-exec', '--max-mutants', '1');
+  assert.deepEqual([skipped.executed, skipped.skipped, skipped.reason, skipped.total, skipped.mutants],
+    [false, true, '已指定 --no-exec', 0, []]);
+  const all = cliJson(0, 'all', root, '--mode', 'quick', '--mutate', '--no-exec', '--format', 'json');
+  assert.equal(all.mutation, null);
+  assert.ok(all.coverage.uncoveredEntrypoints.some(({ entry, reason }) => entry === 'mutate' && reason === skipped.reason));
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('GUI probe detects overflow, clipped and occluded controls, missing labels and broken images', () => {
+  const probe = fileURLToPath(new URL('../skills/badtest/resources/gui-torture-probe.js', import.meta.url));
+  const syntax = run(process.execPath, ['--check', probe]);
+  assert.equal(syntax.status, 0, syntax.stderr);
+  const rect = (left, top, right, bottom) => ({ left, top, right, bottom, width: right - left, height: bottom - top });
+  const element = (tagName, id, bounds, properties = {}) => ({
+    tagName, id, getBoundingClientRect: () => bounds, getAttribute: () => null, contains: () => false, ...properties,
+  });
+  const clipper = element('DIV', 'clipper', rect(5, 5, 23, 40), { style: { overflow: 'hidden' } });
+  const button = element('BUTTON', 'button', rect(10, 10, 30, 30), { parentElement: clipper });
+  const outside = element('BUTTON', 'outside', rect(95, 50, 110, 60), { innerText: 'Next' });
+  const overlay = element('DIV', 'overlay', rect(10, 10, 30, 30));
+  const img = element('IMG', 'image', null, { complete: true, naturalWidth: 0, currentSrc: '/missing.png' });
+  const result = runInNewContext(fs.readFileSync(probe, 'utf8'), {
+    window: { innerWidth: 100, innerHeight: 80, getComputedStyle: node => node.style ?? {} },
+    document: {
+      documentElement: { scrollWidth: 110 },
+      querySelectorAll: selector => selector === 'img' ? [img] : [button, outside],
+      elementFromPoint: () => overlay,
+    },
+  });
+  const plain = JSON.parse(JSON.stringify(result));
+  assert.deepEqual(plain.viewport, { width: 100, height: 80 });
+  assert.deepEqual(plain.summary, {
+    horizontalOverflow: true, clippedControls: 2, occludedControls: 1, unlabeledControls: 1, brokenImages: 1,
+  });
+  assert.deepEqual(plain.clippedControls.map(({ id }) => id), ['button', 'outside']);
+  assert.equal(plain.occludedControls[0].occludedBy.id, 'overlay');
+  assert.equal(plain.unlabeledControls[0].id, 'button');
+  assert.equal(plain.brokenImages[0].src, '/missing.png');
+});
+
+temporaryTest('report renders hostile environment and dynamic results and reloads HTTP and mutation data', root => {
+  const report = buildReportData({
+    recon: {},
+    sandbox: { checks: [], hostileEnv: { hostilePath: true,
+      readonlySource: { executed: true, passed: true }, localeTz: [{ profile: 'UTC', passed: true }],
+      caseSensitive: { executed: false, passed: false, reason: '文件系统受限' },
+    } },
+    fuzzHttp: [{ target: 'http://127.0.0.1:3000', hostOs: 'linux', passed: 0, casesRun: 1, blocker: true, findings: [
+      { ruleId: 'HTTP_SERVER_UNREACHABLE', severity: 'P2-Major', status: 'CAPABILITY_BLOCKER', evidence: 'ECONNREFUSED' },
+    ] }],
+    lifecycle: [{ target: 'app', hostOs: 'macos', passed: 2, casesRun: 2, crashRecovery: {
+      executed: true, recovered: false, staleLocksBeforeRestart: ['app.lock'],
+    }, rounds: [
+      { round: 1, code: 0, durationMs: 1, diskBytes: 10, staleLocks: [] },
+      { round: 2, code: 0, durationMs: 1, diskBytes: 30, staleLocks: ['app.lock'] },
+    ] }],
+    mutation: { hostOs: 'windows', executed: true, total: 2, killed: 1, survived: 1, score: 50, findings: [
+      { ruleId: 'MUTATION_SURVIVED', severity: 'P2-Major', status: 'VERIFIED_FAIL', file: 'src/threshold.mjs' },
+    ] },
+  });
+  const input = write(root, 'report.json', report);
+  const loaded = cliJson(0, 'report', root, '--input', input, '--format', 'json');
+  assert.deepEqual(loaded.fuzzHttp, report.fuzzHttp);
+  assert.deepEqual(loaded.mutation, report.mutation);
+  assert.deepEqual(finding(loaded.findings, 'MUTATION_SURVIVED').os, ['windows']);
+  assert.ok(loaded.coverage.executedEntrypoints.includes('mutate'));
+  assert.equal(loaded.osMatrix.windows.testedLocally, true);
+  const markdown = renderMarkdownReport(loaded);
+  for (const label of ['毒路径 已启用', '只读源码 通过', '区域与时区 UTC 通过', '大小写敏感 未运行',
+    'HTTP 测试 http://127.0.0.1:3000 · 0/1 项通过 · 阻塞 ECONNREFUSED', '崩溃恢复 · 未通过',
+    '末轮残留锁 · app.lock', '磁盘用量 · 10 → 30 字节', '1/2 个变异被捕获 · 变异分 50%']) {
+    assert.ok(markdown.includes(label), label);
+  }
 });
 
 test('dogfood reports no P0 or P1 findings and no findings outside tests', () => {

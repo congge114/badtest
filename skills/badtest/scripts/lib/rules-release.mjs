@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { isRuleSuppressed } from './fs-walk.mjs';
 import { downgradeForTestDoc, isTestOrDocPath, makeFinding, maskSecret,
@@ -8,7 +9,99 @@ const levels = ['P0-Blocker', 'P1-Critical', 'P2-Major', 'P3-Minor'];
 const platforms = ['macos', 'windows', 'linux'];
 const jsExt = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 const codeExt = /\.(?:[cm]?[jt]s|[jt]sx|py|sh|bash|zsh|ps1|rs|go|rb|php|java|cs|ya?ml|toml|json|ini|conf)$/;
-const packageImport = /\b(?:import\s*(?:\(\s*)?|require\s*\(\s*|(?:import|export)\s+[^;]*?\bfrom\s*)["'](@[^/"']+\/[^/"']+|[A-Za-z0-9_][^/"']*)[^"']*["']/g;
+const packageImport = /\b(?:import\s*(?:\(\s*)?|require\s*\(\s*|(?:import|export)\s+[^;]*?\bfrom\s*)["'](@[^/"']+\/[^/"']+|[A-Za-z0-9_][^/"']*)([^"']*)["']/g;
+const nodeBuiltins = new Set(builtinModules.flatMap(name => [name, name.replace(/^node:/, '')]));
+const packageName = /^(?:@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9][a-z0-9._-]*)$/i;
+const undeclaredDependency = 'PKG_UNDECLARED_DEPENDENCY';
+const undeclaredTitle = '生产代码引用未声明的第三方依赖';
+const pythonDists = new Map(Object.entries({
+  cv2: 'opencv-python', PIL: 'pillow', yaml: 'pyyaml', bs4: 'beautifulsoup4', sklearn: 'scikit-learn',
+  dotenv: 'python-dotenv', webview: 'pywebview', wx: 'wxpython', dateutil: 'python-dateutil',
+  Crypto: 'pycryptodome', jwt: 'pyjwt', fitz: 'pymupdf', docx: 'python-docx', pptx: 'python-pptx',
+  magic: 'python-magic', usb: 'pyusb', serial: 'pyserial', gi: 'pygobject',
+  win32api: 'pywin32', win32con: 'pywin32', win32gui: 'pywin32', pywintypes: 'pywin32',
+  objc: 'pyobjc', Foundation: 'pyobjc', AppKit: 'pyobjc', Cocoa: 'pyobjc',
+}));
+const pythonStdlib = new Set([
+  '__future__ _abc _aix_support _ast _asyncio _bisect _blake2 _bz2 _codecs _collections _collections_abc',
+  '_compat_pickle _compression _contextvars _csv _ctypes _curses _datetime _decimal _elementtree _functools',
+  '_gdbm _hashlib _heapq _imp _io _json _locale _lsprof _lzma _markupbase _md5 _msi _multibytecodec',
+  '_multiprocessing _opcode _operator _osx_support _overlapped _pickle _posixshmem _posixsubprocess _py_abc',
+  '_pydecimal _pyio _pylong _queue _random _sha1 _sha2 _sha3 _sha256 _sha512 _signal _sitebuiltins _socket',
+  '_sqlite3 _sre _ssl _stat _statistics _string _strptime _struct _symtable _thread _threading_local',
+  '_tkinter _tokenize _tracemalloc _typing _uuid _warnings _weakref _weakrefset _winapi _zoneinfo _zstd',
+  'abc aifc antigravity argparse array ast asynchat asyncio asyncore atexit audioop base64 bdb binascii',
+  'bisect builtins bz2 cProfile calendar cgi cgitb chunk cmath cmd code codecs codeop collections colorsys',
+  'compileall concurrent configparser contextlib contextvars copy copyreg crypt csv ctypes curses dataclasses',
+  'datetime dbm decimal difflib dis distutils doctest email encodings ensurepip enum errno faulthandler fcntl',
+  'filecmp fileinput fnmatch fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib',
+  'grp gzip hashlib heapq hmac html http idlelib imaplib imghdr imp importlib inspect io ipaddress itertools',
+  'json keyword lib2to3 linecache locale logging lzma mailbox mailcap marshal math mimetypes mmap modulefinder',
+  'msilib msvcrt multiprocessing netrc nis nntplib nt ntpath nturl2path numbers opcode operator optparse',
+  'os ossaudiodev pathlib pdb pickle pickletools pipes pkgutil platform plistlib poplib posix posixpath pprint',
+  'profile pstats pty pwd py_compile pyclbr pydoc pydoc_data queue quopri random re readline reprlib resource',
+  'rlcompleter runpy sched secrets select selectors shelve shlex shutil signal site smtplib smtpd sndhdr socket',
+  'socketserver spwd sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct',
+  'subprocess sunau symtable sys sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this',
+  'threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle turtledemo',
+  'types typing unicodedata unittest urllib uu uuid venv warnings wave weakref webbrowser winreg winsound',
+  'wsgiref xdrlib xml xmlrpc zipapp zipfile zipimport zlib zoneinfo compression annotationlib',
+].join(' ').split(' '));
+
+const normalizeDist = name => name.toLowerCase().replace(/[-_.]+/g, '-');
+const pythonRequirement = /^\s*([a-z0-9][a-z0-9._-]*)(?=\s*(?:$|[<>=!~;@[\]#]))/i;
+
+function pythonDependencies(files) {
+  const manifests = files.filter(file => !file.isSymlink &&
+    (/^requirements.*\.txt$/i.test(file.name) || file.name === 'pyproject.toml'));
+  if (!manifests.length) return null;
+  const declared = new Set();
+  const localModules = new Set();
+  const add = requirement => {
+    const name = pythonRequirement.exec(requirement)?.[1];
+    if (name) declared.add(normalizeDist(name));
+  };
+  for (const file of manifests) {
+    const { text } = safeReadText(file.absPath);
+    if (file.name !== 'pyproject.toml') {
+      text.split(/\r?\n/).forEach(add);
+      continue;
+    }
+    const sections = text.split(/^\s*\[([\w.-]+)\]\s*(?:#.*)?$/m);
+    for (let index = 1; index < sections.length; index += 2) {
+      const section = sections[index];
+      const content = sections[index + 1];
+      if (section === 'project' || section === 'project.optional-dependencies' ||
+          section === 'dependency-groups') {
+        const arrays = section === 'project'
+          ? /^\s*dependencies\s*=\s*\[((?:#[^\r\n]*|"[^"]*"|'[^']*'|[^\]"'#])*)\]/gm
+          : /^\s*[\w.-]+\s*=\s*\[((?:#[^\r\n]*|"[^"]*"|'[^']*'|[^\]"'#])*)\]/gm;
+        for (const [, entries] of content.matchAll(arrays)) {
+          for (const [token] of entries.matchAll(/#[^\r\n]*|"[^"]*"|'[^']*'/g)) {
+            if (!token.startsWith('#')) add(token.slice(1, -1));
+          }
+        }
+      } else if (/^tool\.poetry\.(?:dependencies|dev-dependencies|group\.[^.]+\.dependencies)$/.test(section)) {
+        for (const [, name] of content.matchAll(/^\s*["']?([\w.-]+)["']?\s*=/gm)) {
+          if (name !== 'python') declared.add(normalizeDist(name));
+        }
+      }
+    }
+  }
+  for (const file of files) {
+    if (file.ext !== '.py' || file.isSymlink) continue;
+    localModules.add(path.basename(file.name, '.py'));
+    for (const directory of file.dirPosix.split(path.posix.sep)) localModules.add(directory);
+  }
+  return { declared, localModules };
+}
+
+function pythonImports(line) {
+  const from = /^from\s+([a-z_]\w*)(?:\.\w+)*\s+import\b/i.exec(line);
+  if (from) return [from[1]];
+  const imports = /^import\s+([^#;]+)/.exec(line);
+  return imports ? imports[1].split(',').flatMap(item => /^\s*([a-z_]\w*)/i.exec(item)?.[1] ?? []) : [];
+}
 
 const secretPatterns = [
   new RegExp('\\b(?:AK' + 'IA|AS' + 'IA)[A-Z0-9]{16}\\b', 'g'),
@@ -64,6 +157,8 @@ export function scanReleaseRules(rootDir, walkResult, recon, opts = {}) {
   const target = new Set(opts.targetOs ?? platforms);
   const os = platforms.filter(item => target.has(item));
   const byPackageDir = new Map();
+  const tsPaths = new Map();
+  const pythonDeps = pythonDependencies(walkResult.files);
 
   function emit(file, ruleId, rank, title, recommendation, detail = {}) {
     const { line = null, evidence = file, ignored = new Set(), rootCause = title,
@@ -95,7 +190,12 @@ export function scanReleaseRules(rootDir, walkResult, recon, opts = {}) {
   }
 
   for (const file of walkResult.files) {
-    if (file.name !== 'package.json' || file.isSymlink) continue;
+    if (file.isSymlink) continue;
+    if (file.name === 'tsconfig.json') {
+      const { data } = readJsonSafe(file.absPath);
+      tsPaths.set(file.dirPosix, Object.keys(data?.compilerOptions?.paths ?? {}));
+    }
+    if (file.name !== 'package.json') continue;
     const { data } = readJsonSafe(file.absPath);
     if (!data || typeof data !== 'object') continue;
     byPackageDir.set(file.dirPosix, data);
@@ -112,6 +212,23 @@ export function scanReleaseRules(rootDir, walkResult, recon, opts = {}) {
       dir = parent === '.' ? '' : parent;
     }
     return byPackageDir.get('');
+  }
+
+  function matchesTsPath(dir, specifier) {
+    while (true) {
+      const aliases = tsPaths.get(dir);
+      if (aliases) return aliases.some(alias => {
+        const wildcard = alias.indexOf('*');
+        if (wildcard < 0) return alias === specifier;
+        const prefix = alias.slice(0, wildcard);
+        const suffix = alias.slice(wildcard + 1);
+        return specifier.length >= prefix.length + suffix.length &&
+          specifier.startsWith(prefix) && specifier.endsWith(suffix);
+      });
+      if (!dir) return false;
+      const parent = path.posix.dirname(dir);
+      dir = parent === '.' ? '' : parent;
+    }
   }
 
   for (const file of walkResult.files) {
@@ -133,8 +250,10 @@ export function scanReleaseRules(rootDir, walkResult, recon, opts = {}) {
     const code = codeExt.test(file.ext) || lines[0].startsWith('#!') || file.name === 'Dockerfile';
     const js = jsExt.test(file.ext);
     const python = file.ext === '.py';
-    const pkg = js && !isTestOrDocPath(relative) ? packageFor(file.dirPosix) : undefined;
+    const production = !isTestOrDocPath(relative);
+    const pkg = js && production ? packageFor(file.dirPosix) : undefined;
     let inComment = false;
+    let pythonString;
     for (const [index, original] of lines.entries()) {
       const ignored = parseInlineIgnores(original, lines[index - 1]);
       const { masked, secrets } = maskLine(original);
@@ -164,13 +283,33 @@ export function scanReleaseRules(rootDir, walkResult, recon, opts = {}) {
         emit(relative, id, rank, title, recommendation, { ...detail, ...extra });
       if (devPath.test(line)) emitLine('REL_HARDCODED_DEV_PATH', 1, '代码写死了开发机路径',
         '通过配置或平台路径 API 解析路径');
-      if (pkg?.devDependencies) for (const match of line.matchAll(packageImport)) {
-        const dependency = match[1];
-        if (Object.hasOwn(pkg.devDependencies, dependency) &&
-            ![pkg.dependencies, pkg.optionalDependencies, pkg.peerDependencies]
-              .some(deps => deps && Object.hasOwn(deps, dependency))) {
+      if (pkg) for (const [, dependency, subpath] of line.matchAll(packageImport)) {
+        const declared = [pkg.dependencies, pkg.optionalDependencies, pkg.peerDependencies]
+          .some(deps => deps && Object.hasOwn(deps, dependency));
+        if (declared) continue;
+        if (pkg.devDependencies && Object.hasOwn(pkg.devDependencies, dependency)) {
           emitLine('REL_DEVDEP_IN_PROD', 0, '生产代码引用仅开发依赖',
             '将运行时依赖移入 dependencies 或移除引用', { evidence: dependency });
+        } else if (!dependency.startsWith('node:') && !nodeBuiltins.has(dependency) &&
+            !dependency.startsWith('#') && dependency !== pkg.name && packageName.test(dependency) &&
+            !matchesTsPath(file.dirPosix, dependency + subpath)) {
+          emitLine(undeclaredDependency, 1, undeclaredTitle, '在 package.json 中声明运行时依赖', { evidence: dependency });
+        }
+      }
+      if (python && production && pythonDeps) {
+        if (pythonString) {
+          if (original.includes(pythonString)) pythonString = undefined;
+        } else {
+          const triple = /^(?:[\w.]+\s*=\s*)?[rRuUbBfF]*("""|''')/.exec(line)?.[1];
+          if (triple && line.indexOf(triple) === line.lastIndexOf(triple)) pythonString = triple;
+          for (const modName of pythonImports(original)) {
+            const normal = normalizeDist(modName);
+            if (!pythonStdlib.has(modName) && !pythonDeps.localModules.has(modName) &&
+                !pythonDeps.declared.has(normal) && !pythonDeps.declared.has(pythonDists.get(modName))) {
+              emitLine(undeclaredDependency, 1, undeclaredTitle, '在 Python 项目清单中声明运行时依赖',
+                { confidence: 'MEDIUM', evidence: modName });
+            }
+          }
         }
       }
       if ((js || python) && evalExec.test(line)) emitLine('SEC_EVAL_EXEC', 1,

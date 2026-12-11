@@ -60,10 +60,11 @@ description: "只要用户提及「检查 bug」「找 bug」「排查 bug」「
 - 先记录正常输入，再检查缺值、空值、边界和中断。
 - 比对 stdout、stderr、退出码和资源状态。
 - 为写操作采集前后快照，验证取消、重复提交和回滚。
-- Web UI 委派给 `browser` 子代理执行普通交互用例。
+- Web UI 和 WebView 委派给 `browser` 子代理执行普通交互用例，并在目标视口执行 [GUI 探针](./resources/gui-torture-probe.js)，记录横向溢出、控件裁剪与遮挡、缺失标签及破损图片。
 - browser 输入包括本地 URL、视口、合成账号、步骤与断言。
 - browser 输出包括实际观察、截图、控制台及网络摘要。
 - 缺少 browser 时记录受影响用例与能力阻塞。
+- 对疑似语义缺陷记录最小合成输入、执行步骤、预期结果与观察点。主控在隔离 fixture 中按步骤复现，并仅在观察到差异后标记 `VERIFIED_FAIL`。
 
 ## Phase 5 · Sandbox 与 OS
 
@@ -113,9 +114,11 @@ node ./scripts/badtest.mjs all . --mode standard --format summary
 | `claims` | 文档声明和引用 |
 | `scan` | 静态规则 |
 | `fuzz` | 有界入口验证 |
+| `fuzz-http` | 通过 `--url` 或 `httpUrl` 检查本机回环 HTTP 服务，可用 `--routes` 指定路径 |
 | `config-torture` | 配置恢复与并发保存验证 |
 | `lifecycle` | 使用 `lifecycleCmd` 或 `startCmd` 复测启动命令，默认 5 轮 |
 | `sandbox` | 隔离运行 |
+| `mutate` | 在临时副本中抽查测试能否捕获变异，基线通过后逐个运行 |
 | `report` | 合并输出 |
 | `all` | 运行组合流程 |
 
@@ -123,6 +126,9 @@ node ./scripts/badtest.mjs all . --mode standard --format summary
 - 输出用 `--out <dir>` 和 `--format json|md|both|summary`。
 - 受控验证用 `--cmd <cmd>`、`--args <a,b>`、`--input <json>`。
 - 用 `--verify-cmd <cmd>` 指定沙箱验证命令，用 `--repeat <1..50>` 设置 CLI 启动复测轮数。
+- 用 `--fuzz-files` 添加真实文件输入，用 `--crash-recovery` 检查强制终止后的生命周期恢复。
+- `--max-mutants <1..20>` 限制变异数量，默认 5。用 `all --mutate` 在 standard 或 nuclear 模式显式启用，`--no-exec` 可跳过。
+- `--hostile-path`、`--readonly-source`、`--locale-tz` 和 `--case-sensitive` 分别启用路径、只读源码、区域时区和大小写敏感检查。`--hostile-env` 启用前三项。
 - 用 `--config-file <a,b>` 指定沙箱内的相对配置路径，或在 `.badtest.json` 中设置启动入口和配置文件。[badtest.json.example](./resources/badtest.json.example)
 - 用 `--allow-graceful-reject` 允许配置恢复场景在 stderr 输出提示且无原始异常堆栈时以非零码退出。
 - 用 `--expect-write` 要求并发保存实际更新 JSON 配置。
@@ -138,6 +144,7 @@ node ./scripts/badtest.mjs all . --mode standard --format summary
 - `--extra <json>` 接收数组或 `{"findings":[...]}`。
 - 每项填写 `ruleId`、`severity`、`category`、`status`、`confidence`、`os`、`title`。
 - 同时填写 `file`、`line`、`evidence`、`repro`、`rootCause`、`recommendation`。
+- 在 `repro` 写明可直接执行的最少步骤和输入，附上用于比对的预期与实际结果。
 - `os` 使用字符串数组，枚举与示例见[报告模板](./references/report-template.md)。
 - 合并前定位重叠项，保留平台差异和证据出处。
 

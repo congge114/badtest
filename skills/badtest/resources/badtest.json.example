@@ -3,5 +3,9 @@
   "startCmd": ["node", "bin/app.mjs"],
   "lifecycleCmd": ["node", "bin/app.mjs", "--once"],
   "configFiles": ["config.json", "config/settings.json"],
+  "httpUrl": "http://127.0.0.1:3000",
+  "httpRoutes": ["/health"],
+  "hostileEnv": false,
+  "caseSensitive": false,
   "timeoutMs": 4000
 }

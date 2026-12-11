@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fatalSignals, runCase, stackTrace } from './fuzz-cli.mjs';
+import { scanDirStats } from './lifecycle.mjs';
 import { buildIsolatedEnv, makeFinding } from './utils.mjs';
 
 const hostOs = { darwin: 'macos', win32: 'windows', linux: 'linux' }[process.platform] || 'linux';
@@ -23,6 +24,8 @@ const concurrentFailure = ['FOOL_CONCURRENT_SAVE_FAIL', 'P1-Critical', 'FOOLPROO
 const recoveryFailure = ['FOOL_CONFIG_RECOVERY_FAILED', 'P1-Critical', 'FOOLPROOF', '配置恢复进程返回非零退出码'];
 const corruptedSave = ['FOOL_CONFIG_CORRUPTED_ON_SAVE', 'P0-Blocker', 'BUG', '并发保存后配置缺失、为空或不是有效 JSON'];
 const lostUpdate = ['FOOL_CONFIG_LOST_UPDATE', 'P1-Critical', 'BUG', '并发保存后配置更新丢失'];
+const corruptedCrash = ['FOOL_CONFIG_CORRUPTED_ON_CRASH', 'P0-Blocker', 'BUG', '强制终止后配置不是有效 JSON'];
+const staleLockFailure = ['FOOL_STALE_LOCK_RECOVERY_FAIL', 'P1-Critical', 'FOOLPROOF', '强制终止后配置进程无法重启'];
 
 function inspectConfig(file, seed) {
   let info;
@@ -109,7 +112,7 @@ function resolveConfig(cwd, file) {
 export async function tortureConfig(cmd, baseArgs = [], opts = {}) {
   const { configFiles = ['config.json'], mode = 'standard', timeoutMs = 4000,
     forensicsDir = null, label = '', signal, sourceRoot = null, allowGracefulReject = false,
-    expectWrite = false, expectWriteKeys: templates = [] } = opts;
+    expectWrite = false, expectWriteKeys: templates = [], crashTest = mode === 'nuclear' } = opts;
   const expectWriteKeys = [templates].flat().filter(key => typeof key === 'string' && key.includes('{id}'));
   const command = /[/\\]/.test(cmd) ? path.resolve(cmd) : cmd;
   const target = label || path.basename(cmd);
@@ -144,10 +147,6 @@ export async function tortureConfig(cmd, baseArgs = [], opts = {}) {
           fs.fchmodSync(readOnlyFd, 0o444);
         }
         result.casesRun++;
-        const outcomes = await Promise.all((concurrent ? instanceIds : ['1']).map((id) => runCase(command, baseArgs, {
-          cwd, env: concurrent ? { ...env, BADTEST_INSTANCE_ID: id, BADTEST_CONFIG_FILE: path.join(cwd, caseFiles[0]) } : env,
-          timeoutMs, signal, forensicsDir, name: 'cfg-' + caseName + (concurrent ? '-' + id : ''),
-        })));
         let failed = false;
         const add = ([ruleId, severity, category, title], evidence, subject,
           recommendation = '处理损坏的配置并验证原子保存与错误恢复', status = 'VERIFIED_FAIL') => {
@@ -157,6 +156,37 @@ export async function tortureConfig(cmd, baseArgs = [], opts = {}) {
             file: target, evidence: [caseName, subject, evidence].join(' · '), recommendation,
           }));
         };
+        if (caseName === 'sigkill-mid-write') {
+          const crashEnv = { ...env, BADTEST_CONFIG_FILE: path.join(cwd, caseFiles[0]) };
+          const settings = { cwd, timeoutMs, signal, forensicsDir };
+          await runCase(command, baseArgs, {
+            ...settings, env: { ...crashEnv, BADTEST_CRASH_PROBE: '1' }, name: 'cfg-' + caseName,
+            killAfterMs: Math.min(120, Math.floor(timeoutMs / 4)),
+          });
+          if (signal?.aborted) return;
+          for (const file of caseFiles.filter(item => /\.json$/i.test(item))) {
+            if (!inspectConfig(path.join(cwd, file), contentsByFile.get(file)).validJson) {
+              add(corruptedCrash, '无法读取有效 JSON', file, '先写入临时文件，再通过重命名原子替换配置');
+            }
+          }
+          const locks = scanDirStats(cwd).lockFiles;
+          const restart = await runCase(command, baseArgs, {
+            ...settings, env: crashEnv, name: 'cfg-restart-after-sigkill',
+          });
+          if (restart.forensics) result.forensics.push(restart.forensics);
+          if (signal?.aborted) return;
+          if (restart.code !== 0 || restart.timedOut || restart.signal || restart.spawnError ||
+              stackTrace.test(restart.stdout) || stackTrace.test(restart.stderr)) {
+            add(staleLockFailure, 'code=' + restart.code + ' timeout=' + restart.timedOut +
+              ' signal=' + restart.signal + ' · 锁文件 ' + (locks.join(', ') || '无'), caseFiles.join(', '));
+          }
+          if (!failed) result.passed++;
+          return;
+        }
+        const outcomes = await Promise.all((concurrent ? instanceIds : ['1']).map((id) => runCase(command, baseArgs, {
+          cwd, env: concurrent ? { ...env, BADTEST_INSTANCE_ID: id, BADTEST_CONFIG_FILE: path.join(cwd, caseFiles[0]) } : env,
+          timeoutMs, signal, forensicsDir, name: 'cfg-' + caseName + (concurrent ? '-' + id : ''),
+        })));
         const caseExecuted = outcomes.some(outcome => !outcome.spawnError);
         executed ||= caseExecuted;
         for (const [index, outcome] of outcomes.entries()) {
@@ -235,6 +265,7 @@ export async function tortureConfig(cmd, baseArgs = [], opts = {}) {
       }
     }
     if (mode !== 'quick' && files.length) await test('concurrent-save', files, seeds);
+    if (crashTest && !result.blocker && files.length && !signal?.aborted) await test('sigkill-mid-write', files, seeds);
     return result;
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

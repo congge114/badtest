@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { walkRepo } from './fs-walk.mjs';
+import { assertLoopbackUrl, isHttpRoute } from './fuzz-http.mjs';
 import { commandExists, envNamePattern, readJsonSafe, runCmdSync, safeReadText, toPosix } from './utils.mjs';
 
 const manifestNames = new Set(['package.json', 'plugin.json', 'pyproject.toml', 'Cargo.toml',
@@ -51,6 +52,10 @@ export function readProjectConfig(rootDir) {
       };
       const writeTemplate = value => nonEmptyString(value) && value.includes('{id}');
       const validators = {
+        httpUrl: value => {
+          try { return Boolean(assertLoopbackUrl(value)); } catch { return false; }
+        },
+        httpRoutes: value => Array.isArray(value) && value.every(isHttpRoute),
         configFiles: value => Array.isArray(value) && value.every(relativeFile),
         entrypoints: value => Array.isArray(value) && value.every(nonEmptyString),
         timeoutMs: value => Number.isInteger(value) && value >= 1 && value <= 2147483647,
@@ -63,6 +68,9 @@ export function readProjectConfig(rootDir) {
       const command = value => nonEmptyString(value) ||
         (Array.isArray(value) && value.length > 0 && value.every(nonEmptyString));
       for (const key of ['testCmd', 'buildCmd', 'startCmd', 'lifecycleCmd']) validators[key] = command;
+      for (const key of ['hostilePath', 'readonlySource', 'localeTz', 'caseSensitive', 'hostileEnv']) {
+        validators[key] = value => typeof value === 'boolean';
+      }
       for (const [key, validate] of Object.entries(validators)) {
         if (Object.hasOwn(parsed, key) && !validate(parsed[key])) validationErrors.push(key + ' 的值无效');
       }

@@ -42,9 +42,16 @@ export function deduplicateFindings(findings) {
   ).map((finding, index) => ({ ...finding, id: 'BT-' + String(index + 1).padStart(3, '0') }));
 }
 
+function runFindings(runs) {
+  return runs.flatMap(({ findings = [], hostOs }) => findings.map(finding =>
+    hostOs && !finding.os?.length ? { ...finding, os: [hostOs] } : finding));
+}
+
 export function computeVerdict(findings, recon, opts = {}) {
-  const { preflight = null, sandbox, fuzz = [], configTorture = [], lifecycle = [], targetOs = allOs, extraSkipped = [] } = opts;
-  const additionalFindings = [...(preflight?.findings ?? []), ...lifecycle.flatMap((item) => item.findings ?? [])];
+  const { preflight = null, sandbox, fuzz = [], fuzzHttp = [], configTorture = [], lifecycle = [], mutation = null,
+    targetOs = allOs, extraSkipped = [] } = opts;
+  const additionalFindings = [...(preflight?.findings ?? []), ...lifecycle.flatMap((item) => item.findings ?? []),
+    ...runFindings(fuzzHttp), ...runFindings(mutation ? [mutation] : [])];
   if (additionalFindings.length) findings = deduplicateFindings([...findings, ...additionalFindings]);
   const counts = { P0: 0, P1: 0, P2: 0, P3: 0, byCategory: Object.create(null) };
   for (const raw of findings) {
@@ -62,13 +69,17 @@ export function computeVerdict(findings, recon, opts = {}) {
   const isBlockerOnly = item => item.blocker === true && item.passed === 0;
   const wasExecuted = item => item.casesRun > 0 && !isBlockerOnly(item);
   const executedFuzz = fuzz.filter(wasExecuted);
+  const executedHttpFuzz = fuzzHttp.filter(wasExecuted);
   const executedConfigTorture = configTorture.filter(wasExecuted);
   const executedLifecycle = lifecycle.filter(wasExecuted);
-  const dynamicRuns = [...executedFuzz, ...executedConfigTorture, ...executedLifecycle];
-  const blockedRuns = [...fuzz, ...configTorture, ...lifecycle].filter(isBlockerOnly);
+  const dynamicRuns = [...executedFuzz, ...executedHttpFuzz, ...executedConfigTorture, ...executedLifecycle];
+  const executedMutation = mutation?.executed && mutation.total > 0;
+  if (executedMutation) dynamicRuns.push({ ...mutation, casesRun: mutation.total, passed: mutation.killed });
+  const blockedRuns = [...fuzz, ...fuzzHttp, ...configTorture, ...lifecycle].filter(isBlockerOnly);
   const containerNonBehavioral = sandbox?.container?.checks?.some(item => item.passed && item.behavioral !== true);
   const uncoveredEntrypoints = [...(sandbox?.skippedEntrypoints ?? []), ...extraSkipped,
     ...configTorture.flatMap(item => item.uncovered ?? [])];
+  if (mutation?.reason) uncoveredEntrypoints.push({ entry: 'mutate', reason: mutation.reason });
   let allBehavioral = targetOs.length > 0;
   let hasRuntimeEvidence = targetOs.includes('linux') && Boolean(containerNonBehavioral);
   let hasLocalFailureOrBlocker = false;
@@ -121,8 +132,10 @@ export function computeVerdict(findings, recon, opts = {}) {
   const staticOrSimulatedOs = targetOs.filter(target => !nativeTestedOs.includes(target) && !syntaxOnlyOs.includes(target));
   const executedEntrypoints = [...new Set([
     ...sandboxEntrypoints, ...executedFuzz.map(({ target }) => 'fuzz:' + target),
+    ...executedHttpFuzz.map(({ target }) => 'fuzz-http:' + target),
     ...executedConfigTorture.map(({ target }) => 'config-torture:' + target),
     ...executedLifecycle.map(({ target }) => 'lifecycle:' + target),
+    ...(executedMutation ? ['mutate'] : []),
   ])];
   uncoveredEntrypoints.push(...staticOrSimulatedOs.map(entry => ({ entry, reason: '仅静态检查或模拟验证' })));
   if (!executedEntrypoints.length && !hasRuntimeEvidence) {
@@ -187,25 +200,28 @@ export function generateCiMatrixYaml(recon) {
 }
 
 export function buildReportData({
-  recon, claims = [], findings = [], fuzz = [], configTorture = [], lifecycle = [], sandbox = null, preflight = null,
+  recon, claims = [], findings = [], fuzz = [], fuzzHttp = [], configTorture = [], lifecycle = [], mutation = null,
+  sandbox = null, preflight = null,
   mode = 'standard', targetOs = allOs, testedInCi, extraSkipped = [], generatedAt = new Date().toISOString(),
 }) {
   const fuzzRuns = Array.isArray(fuzz) ? fuzz : [fuzz].filter(Boolean);
+  const httpRuns = Array.isArray(fuzzHttp) ? fuzzHttp : [fuzzHttp].filter(Boolean);
   const configRuns = Array.isArray(configTorture) ? configTorture : [configTorture].filter(Boolean);
   const lifecycleRuns = Array.isArray(lifecycle) ? lifecycle : [lifecycle].filter(Boolean);
   const claimList = Array.isArray(claims) ? claims : claims?.claims ?? [];
   const allFindings = [
     ...findings, ...(claims?.findings ?? []), ...fuzzRuns.flatMap((item) => item.findings ?? []),
+    ...runFindings(httpRuns), ...runFindings(mutation ? [mutation] : []),
     ...configRuns.flatMap((item) => item.findings ?? []),
     ...lifecycleRuns.flatMap((item) => item.findings ?? []),
     ...(sandbox?.findings ?? []),
   ];
   const combined = deduplicateFindings([...allFindings, ...(preflight?.findings ?? [])]);
   return {
-    generatedAt, mode, targetOs, recon, claims: claimList, findings: combined, fuzz: fuzzRuns,
-    configTorture: configRuns, lifecycle: lifecycleRuns, sandbox, preflight,
-    ...computeVerdict(combined, recon, { targetOs, testedInCi, fuzz: fuzzRuns, configTorture: configRuns,
-      lifecycle: lifecycleRuns, sandbox, extraSkipped }),
+    generatedAt, mode, targetOs, recon, claims: claimList, findings: combined, fuzz: fuzzRuns, fuzzHttp: httpRuns,
+    configTorture: configRuns, lifecycle: lifecycleRuns, mutation, sandbox, preflight,
+    ...computeVerdict(combined, recon, { targetOs, testedInCi, fuzz: fuzzRuns, fuzzHttp: httpRuns, configTorture: configRuns,
+      lifecycle: lifecycleRuns, mutation, sandbox, extraSkipped }),
     ciMatrixYaml: recon.ci?.has3OsMatrix ? null : generateCiMatrixYaml(recon),
   };
 }
@@ -217,8 +233,8 @@ function markdownValue(value) {
 }
 
 export function renderMarkdownReport(reportData) {
-  const { verdict, score, counts, osMatrix, claims, sandbox, fuzz, configTorture = [], lifecycle = [], findings,
-    ciMatrixYaml, coverage, preflight } = reportData;
+  const { verdict, score, counts, osMatrix, claims, sandbox, fuzz, fuzzHttp = [], configTorture = [], lifecycle = [], findings,
+    ciMatrixYaml, coverage, preflight, mutation = null } = reportData;
   const list = values => values.length ? values.map(markdownValue).join('、') : '无';
   const preflightStatus = preflight == null ? '未运行' : !preflight.ok ? '未通过' :
     preflight.checks?.some(check => !check.passed) ? '通过（有警告）' : '通过';
@@ -262,8 +278,26 @@ export function renderMarkdownReport(reportData) {
       ? '- 容器检查 ' + container.checks.filter((check) => check.passed).length + '/' + container.checks.length + ' 项通过。'
       : '- 容器 ' + markdownValue(container.reason));
   }
-  if (!fuzz.length && !configTorture.length && !lifecycle.length) lines.push('- 动态测试未运行。');
+  if (sandbox?.hostileEnv) {
+    const { hostilePath, readonlySource, localeTz = [], caseSensitive } = sandbox.hostileEnv;
+    const status = item => !item ? '未启用' : item.passed ? '通过' : item.executed ? '未通过' : '未运行';
+    const detail = item => status(item) + (item?.reason ? '（' + markdownValue(item.reason) + '）' : '');
+    const profiles = localeTz.map(item => markdownValue(item.profile) + ' ' + (item.passed ? '通过' : '未通过'));
+    lines.push('- 恶劣环境 · 毒路径 ' + (hostilePath ? '已启用' : '未启用') + ' · 只读源码 ' +
+      detail(readonlySource) + ' · 区域与时区 ' + (profiles.join('、') || '未启用') +
+      ' · 大小写敏感 ' + detail(caseSensitive));
+  }
+  if (!fuzz.length && !fuzzHttp.length && !configTorture.length && !lifecycle.length && !mutation) {
+    lines.push('- 动态测试未运行。');
+  }
   for (const item of fuzz) lines.push('- ' + markdownValue(item.target) + ' · ' + item.passed + '/' + item.casesRun + ' 项通过。');
+  for (const item of fuzzHttp) {
+    const blocker = item.findings?.find(finding => finding.status === 'CAPABILITY_BLOCKER');
+    const reason = item.reason || blocker?.evidence || blocker?.title;
+    const status = item.blocker ? ' · 阻塞 ' + markdownValue(reason || '未完成 HTTP 检查') :
+      item.skipped && reason ? ' · 跳过 ' + markdownValue(reason) : '';
+    lines.push('- HTTP 测试 ' + markdownValue(item.target) + ' · ' + item.passed + '/' + item.casesRun + ' 项通过' + status + '。');
+  }
   for (const item of configTorture) {
     lines.push('- 配置测试 ' + markdownValue(item.target) + ' · ' + item.passed + '/' + item.casesRun + ' 项通过。');
     const levels = { 'per-instance': '逐实例核对', 'modified-only': '仅文件变化', 'integrity-only': '仅 JSON 完整性' };
@@ -274,10 +308,30 @@ export function renderMarkdownReport(reportData) {
   }
   for (const item of lifecycle) {
     lines.push('- 生命周期测试 ' + markdownValue(item.target) + ' · ' + item.passed + '/' + item.casesRun + ' 轮通过。');
-    for (const round of item.rounds ?? []) {
+    const rounds = item.rounds ?? [];
+    if (item.crashRecovery?.executed) {
+      const { recovered, staleLocksBeforeRestart = [] } = item.crashRecovery;
+      lines.push('  - 崩溃恢复 · ' + (recovered ? '通过' : '未通过') + ' · 重启前残留锁 ' + list(staleLocksBeforeRestart));
+    } else if (item.crashRecovery) {
+      lines.push('  - 崩溃恢复 · 未运行' + (item.crashRecovery.reason ? ' · ' + markdownValue(item.crashRecovery.reason) : ''));
+    }
+    const lockRounds = rounds.filter(round => Array.isArray(round.staleLocks));
+    if (lockRounds.length) lines.push('  - 末轮残留锁 · ' + list(lockRounds.at(-1).staleLocks));
+    const diskRounds = rounds.filter(round => Number.isFinite(round.diskBytes));
+    if (diskRounds.length) {
+      const first = diskRounds[0].diskBytes;
+      const last = diskRounds.at(-1).diskBytes;
+      lines.push('  - 磁盘用量 · ' + first + ' → ' + last + ' 字节（变化 ' + (last - first) + ' 字节）');
+    }
+    for (const round of rounds) {
       const status = round.timedOut ? '超时' : round.spawnError || round.signal || '退出码 ' + round.code;
       lines.push('  - 第 ' + round.round + ' 轮 · ' + markdownValue(status) + ' · ' + round.durationMs + ' ms');
     }
+  }
+  if (mutation) {
+    const outcome = mutation.reason ? markdownValue(mutation.reason) : mutation.score == null ? '无可用变异' :
+      mutation.killed + '/' + mutation.total + ' 个变异被捕获 · 变异分 ' + mutation.score + '%';
+    lines.push('- 变异测试 · ' + outcome);
   }
   for (const item of [...fuzz, ...configTorture, ...lifecycle]) {
     for (const capture of item.forensics ?? []) {

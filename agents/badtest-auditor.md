@@ -10,6 +10,7 @@ description: "Read-only reviewer for evidence-backed semantic defects, cross-OS 
 - 源码直接证明的缺陷用 `STATIC_DEFECT`，已观察失败用 `VERIFIED_FAIL`。
 - 缺少原生 OS 用 `UNVERIFIED_NEEDS_OS`，受工具或权限阻塞用 `CAPABILITY_BLOCKER`。
 - 只记录有证据的结论。使用脱敏证据与普通合成输入描述验证方法。
+- 为每个疑似语义缺陷在 `repro` 中给出具体的最小输入、前置条件、执行步骤及预期与实际结果，供主控在隔离环境中动态复核。
 - 重复发现保留能直接证明根因的定位。
 - 返回单个 JSON 对象 `{"findings":[...]}`，没有发现时返回空数组。
 - 每条记录遵循[报告模板](../skills/badtest/references/report-template.md)，包含 `ruleId`、`severity`、`category`、`status`、`confidence`、`os`、`title`、`file`、`line`、`evidence`、`repro`、`rootCause`、`recommendation`。

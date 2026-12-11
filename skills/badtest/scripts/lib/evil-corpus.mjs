@@ -1,3 +1,32 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export function createEvilFiles(dir, mode = 'standard') {
+  const fixtureDir = path.join(dir, 'evil-files');
+  fs.mkdirSync(fixtureDir);
+  const { stdin } = getEvilCorpus(mode);
+  const contents = {
+    'empty.bin': '',
+    'deep-nested.json': '['.repeat(500) + '0' + ']'.repeat(500),
+    'invalid-utf8.txt': Buffer.from([0xff, 0xfe, 0x80, 0xc0, 0xaf, 0x0a]),
+    'bom-crlf.json': '\uFEFF{"ok":true}\r\n',
+    'proto-pollution.json': stdin.find(item => item.name === 'proto-json').data,
+  };
+  const files = Object.entries(contents).map(([name, data]) => {
+    const file = path.join(fixtureDir, name);
+    fs.writeFileSync(file, data, { flag: 'wx' });
+    return { name, path: file };
+  });
+  if (process.platform !== 'win32') {
+    const name = 'escape-link';
+    const file = path.join(fixtureDir, name);
+    fs.symlinkSync(path.join(os.tmpdir(), 'badtest-nonexistent-escape-target'), file);
+    files.push({ name, path: file });
+  }
+  return files;
+}
+
 export function getEvilCorpus(mode = 'standard') {
   const argv = Object.entries({
     empty: '',

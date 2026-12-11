@@ -9,7 +9,7 @@ import { buildIsolatedEnv, makeFinding, readJsonSafe, safeReadText, toPosix } fr
 const hostOs = { darwin: 'macos', win32: 'windows', linux: 'linux' }[process.platform] || 'linux';
 const excluded = new Set(['.git', 'node_modules', '.badtest-out', 'dist', 'build', 'coverage', '.venv', 'venv', 'target']);
 
-function copiedPath(root, relative) {
+export function copiedPath(root, relative) {
   if (typeof relative !== 'string' || !relative || path.isAbsolute(relative)) return null;
   const absolute = path.resolve(root, relative);
   const local = path.relative(root, absolute);
@@ -17,7 +17,7 @@ function copiedPath(root, relative) {
   return absolute;
 }
 
-function filesUnder(root) {
+export function filesUnder(root) {
   return fs.readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
     const name = path.join(root, entry.name);
     if (entry.isDirectory()) return filesUnder(name);
@@ -29,9 +29,36 @@ function isFile(file) {
   return file !== null && fs.statSync(file, { throwIfNoEntry: false })?.isFile();
 }
 
-function processTail(runResult) {
+export function processTail(runResult) {
   return [runResult.stdout, runResult.stderr].filter(Boolean).join('\n').trim().slice(-600) ||
     runResult.error?.code || '退出码 ' + runResult.status;
+}
+
+export function copySandboxSource(rootDir, copy, ignoreCfg = loadBadtestIgnore(rootDir)) {
+  fs.cpSync(rootDir, copy, {
+    recursive: true,
+    filter(source) {
+      if (source === rootDir) return true;
+      const name = path.basename(source);
+      if (excluded.has(name) || name.endsWith('.tgz')) return false;
+      const stat = fs.lstatSync(source);
+      const relative = toPosix(path.relative(rootDir, source));
+      return !stat.isSymbolicLink() && !ignoreCfg.pathMatchers.some(match => match(relative, stat.isDirectory()));
+    },
+  });
+}
+
+function setTreeWritable(dir, writable) {
+  if (writable) fs.chmodSync(dir, 0o755);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const absolute = path.join(dir, entry.name);
+    if (entry.isDirectory()) setTreeWritable(absolute, writable);
+    else if (entry.isFile()) {
+      const mode = fs.statSync(absolute).mode & 0o777;
+      fs.chmodSync(absolute, writable ? (mode | 0o200) : (mode & ~0o222));
+    }
+  }
+  if (!writable) fs.chmodSync(dir, 0o555);
 }
 
 function specReferences(source) {
@@ -55,11 +82,13 @@ export async function runSandbox(rootDir, recon, opts = {}) {
   rootDir = path.resolve(rootDir);
   const ignoreCfg = loadBadtestIgnore(rootDir);
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'badtest-sandbox-'));
-  const copy = path.join(tempDir, opts.mode === 'nuclear' ? 'badtest 空格' : 'repo');
+  const hostilePath = Boolean(opts.hostilePath || opts.mode === 'nuclear');
+  const copy = path.join(tempDir, hostilePath ? 'badtest 空格 (测试)' : 'repo');
   const result = {
     hostOs, tempDir, tempDirCleaned: false, checks: [], findings: [],
     executedEntrypoints: [], skippedEntrypoints: [],
     container: { available: false, executed: false, reason: '未请求容器检查' },
+    hostileEnv: { hostilePath, readonlySource: null, localeTz: [], caseSensitive: null },
   };
   const { testCmd, timeoutMs } = recon.projectConfig?.data ?? {};
   const configTimeout = Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647 ? timeoutMs : undefined;
@@ -67,11 +96,12 @@ export async function runSandbox(rootDir, recon, opts = {}) {
   const binTargets = recon.entrypoints?.bins ?? [];
   const execute = entry => result.executedEntrypoints.push(entry);
   const skip = (entry, reason) => result.skippedEntrypoints.push({ entry, reason });
-  const add = (ruleId, severity, category, title, file, evidence, repro, recommendation, status = 'VERIFIED_FAIL') => {
+  const add = (ruleId, severity, category, title, file, evidence, repro, recommendation,
+    status = 'VERIFIED_FAIL', os = [hostOs]) => {
     if (isRuleSuppressed(ignoreCfg, ruleId, file)) return;
     result.findings.push(makeFinding({
       ruleId, severity, category, status, confidence: 'HIGH',
-      title, file, line: null, os: [hostOs], evidence, repro,
+      title, file, line: null, os, evidence, repro,
       rootCause: title, recommendation,
     }));
   };
@@ -81,18 +111,9 @@ export async function runSandbox(rootDir, recon, opts = {}) {
     timeout: duration, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024, env,
   });
 
+  let sourceLocked = false;
   try {
-    fs.cpSync(rootDir, copy, {
-      recursive: true,
-      filter(source) {
-        if (source === rootDir) return true;
-        const name = path.basename(source);
-        if (excluded.has(name) || name.endsWith('.tgz')) return false;
-        const stat = fs.lstatSync(source);
-        const relPosix = toPosix(path.relative(rootDir, source));
-        return !stat.isSymbolicLink() && !ignoreCfg.pathMatchers.some(match => match(relPosix, stat.isDirectory()));
-      },
-    });
+    copySandboxSource(rootDir, copy, ignoreCfg);
 
     const manifestPath = path.join(copy, 'package.json');
     const manifestRes = isFile(manifestPath) ? readJsonSafe(manifestPath) : null;
@@ -217,6 +238,9 @@ export async function runSandbox(rootDir, recon, opts = {}) {
     const [pytestBin, ...pytestArgs] = Array.isArray(pytestCmd) ? pytestCmd :
       hasPytest && pythonBin ? [pythonBin, '-m', 'pytest'] : [];
     const skipExecution = opts.noExec ? '已指定 --no-exec' : opts.mode === 'quick' ? 'quick 模式跳过动态测试' : null;
+    const verifyCmd = opts.verifyCmd ?? testCmd;
+    let rerunTest;
+    let baselinePassed = false;
     if (recon.languages?.includes('Python') || pythonMains.length || pythonTests.length) {
       const pyFiles = files.filter(file => file.endsWith('.py')).map(file => path.relative(copy, file));
       if (!pythonBin && pyFiles.length) skip('py_compile', '未找到 Python 解释器');
@@ -256,8 +280,9 @@ export async function runSandbox(rootDir, recon, opts = {}) {
           skip('pytest', skipExecution ?? '未检测到 pytest 运行环境');
         } else {
           const pytestTimeout = opts.timeoutMs ?? Math.max(timeout, 120000);
-          const tested = run(pytestBin, [...pytestArgs, '-q', '--basetemp', path.join(tempDir, 'pytest-tmp')],
-            pytestTimeout, isolatedEnv);
+          const runPytest = (env, tempName) => run(pytestBin,
+            [...pytestArgs, '-q', '--basetemp', path.join(tempDir, tempName)], pytestTimeout, env);
+          const tested = runPytest(isolatedEnv, 'pytest-tmp');
           const output = [tested.stdout, tested.stderr].join('\n');
           const isEmpty = tested.status === 5 || (tested.status !== 0 && /no tests ran|collected 0 items/i.test(output));
           const collectedMatch = /\bcollected\s+(\d+)\s+items?\b/i.exec(output);
@@ -265,6 +290,10 @@ export async function runSandbox(rootDir, recon, opts = {}) {
           const collected = isEmpty ? 0 : collectedMatch ? Number(collectedMatch[1])
             : summaryCounts.length ? summaryCounts.reduce((sum, match) => sum + Number(match[1]), 0) : null;
           const check = { name: 'pytest', passed: tested.status === 0, exitCode: tested.status, collected };
+          if (verifyCmd == null) {
+            rerunTest = runPytest;
+            baselinePassed = check.passed;
+          }
           result.checks.push(check);
           if (!check.passed) {
             check.reason = processTail(tested);
@@ -309,7 +338,6 @@ export async function runSandbox(rootDir, recon, opts = {}) {
       skip(file, '未运行 PyInstaller 原生构建');
     }
 
-    const verifyCmd = opts.verifyCmd ?? testCmd;
     const [binary, ...args] = parseVerifyCommand(verifyCmd);
     if (verifyCmd != null) {
       const preflightBlocked = opts.preflight?.checks?.some(check => check.name === 'verify command' && !check.passed);
@@ -317,8 +345,10 @@ export async function runSandbox(rootDir, recon, opts = {}) {
         skip('verifyCmd', skipExecution ?? '预检未找到验证命令');
       } else {
         const command = binary && isRelativeCommand(binary) ? copiedPath(copy, binary) : binary;
-        const verified = command ? run(command, args, timeout, isolatedEnv) : { error: { code: 'ENOENT' } };
+        if (command) rerunTest = env => run(command, args, timeout, env);
+        const verified = rerunTest?.(isolatedEnv) ?? { error: { code: 'ENOENT' } };
         const check = { name: 'verifyCmd', passed: verified.status === 0 };
+        baselinePassed = check.passed;
         result.checks.push(check);
         if (verified.error?.code === 'ENOENT') {
           check.blocker = true;
@@ -335,6 +365,57 @@ export async function runSandbox(rootDir, recon, opts = {}) {
           }
         }
       }
+    }
+
+    if (opts.readonlySource) {
+      if (process.platform === 'win32') {
+        const reason = 'Windows 暂跳过只读源码树 chmod 校验';
+        result.hostileEnv.readonlySource = { supported: false, executed: false, passed: false, reason };
+        skip('readonly-source', reason);
+      } else if (!skipExecution && rerunTest) {
+        const name = 'readonly-source';
+        let tested;
+        try {
+          sourceLocked = true;
+          setTreeWritable(copy, false);
+          tested = rerunTest(isolatedEnv, 'pytest-' + name);
+        } finally {
+          setTreeWritable(copy, true);
+          sourceLocked = false;
+        }
+        const passed = tested.status === 0;
+        result.hostileEnv.readonlySource = { supported: true, executed: true, passed };
+        result.checks.push({ name, passed });
+        if (!passed) add('SANDBOX_READONLY_WRITE_FAIL', 'P1-Critical', 'FOOLPROOF', '只读源码树中的验证命令失败',
+          null, processTail(tested), 'badtest sandbox . --readonly-source',
+          '将运行时缓存、日志和临时文件写入 TMPDIR/用户数据目录而非源码目录');
+      }
+    }
+
+    if (opts.localeTz && !skipExecution && rerunTest && baselinePassed) {
+      const profiles = [
+        { name: 'C-UTC', env: { LANG: 'C', LC_ALL: 'C', TZ: 'UTC' } },
+        { name: 'UTC+14', env: { TZ: 'Pacific/Kiritimati' } },
+      ];
+      for (const { name: profile, env } of profiles) {
+        const tested = rerunTest({ ...isolatedEnv, ...env }, 'pytest-' + profile);
+        const passed = tested.status === 0;
+        const reason = passed ? null : processTail(tested);
+        result.hostileEnv.localeTz.push({ profile, passed, reason });
+        result.checks.push({ name: 'locale-tz:' + profile, passed });
+        if (!passed) add('SANDBOX_LOCALE_TZ_FAIL', 'P1-Critical', 'CROSS_OS', '验证命令在指定区域设置或时区下失败',
+          null, profile + ' ' + reason, 'badtest sandbox . --locale-tz',
+          '使用显式区域设置和时区处理与环境相关的数据', 'VERIFIED_FAIL', ['macos', 'windows', 'linux']);
+      }
+    }
+
+    if (opts.caseSensitive) {
+      const { runCaseSensitiveCheck } = await import('./case-sensitive.mjs');
+      const cs = await runCaseSensitiveCheck(rootDir, recon, { ...opts, timeoutMs: timeout });
+      result.hostileEnv.caseSensitive = cs;
+      result.findings.push(...cs.findings);
+      result.checks.push(...cs.checks);
+      if (!cs.executed && !cs.alreadyCaseSensitive) skip('case-sensitive', cs.reason);
     }
     const configuredEntrypoints = recon.projectConfig?.data?.entrypoints;
     const appEntrypoints = Array.isArray(configuredEntrypoints) ? configuredEntrypoints.filter(entry => typeof entry === 'string') : [];
@@ -386,6 +467,7 @@ export async function runSandbox(rootDir, recon, opts = {}) {
       }
     }
   } finally {
+    if (sourceLocked) setTreeWritable(copy, true);
     if (!opts.keepSandbox) {
       try {
         fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
